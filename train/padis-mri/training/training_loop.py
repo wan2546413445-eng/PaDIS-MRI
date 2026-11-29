@@ -184,6 +184,8 @@ def training_loop(
             torch.distributed.barrier() # rank 0 goes first
         with dnnlib.util.open_url(resume_pkl, verbose=(dist.get_rank() == 0)) as f:
             data = pickle.load(f)
+            if data.get('lsc_deployment_only'):
+                raise ValueError('Use the original training snapshot for resume or transfer')
         if dist.get_rank() == 0:
             torch.distributed.barrier() # other ranks follow
         misc.copy_params_and_buffers(src_module=data['ema'], dst_module=net, require_all=False)
@@ -244,8 +246,24 @@ def training_loop(
             batch_mul_avg = np.sum(np.array(p_list) * np.array([4, 2, 1]))  # 2
             
     smoke = os.environ.get('PADIS_GT_SMOKE') == '1'
+    profile_lsc = os.getenv('PADIS_LSC_PROFILE') == '1'
+    profile_rows = []
+
+    def record_phase(phase):
+        peak = torch.cuda.max_memory_allocated(device) / 2**30
+        phase_peaks[phase] = max(phase_peaks.get(phase, 0), peak)
+        reserved.append(torch.cuda.max_memory_reserved(device) / 2**30)
+        torch.cuda.reset_peak_memory_stats(device)
+
     smoke_sizes = set()
     while True:
+        if profile_lsc:
+            torch.cuda.synchronize(device)
+            torch.cuda.reset_peak_memory_stats(device)
+            start = time.perf_counter()
+            sizes = []
+            phase_peaks = {}
+            reserved = []
         if smoke:
             torch.cuda.synchronize(device)
             torch.cuda.reset_peak_memory_stats(device)
@@ -264,6 +282,8 @@ def training_loop(
                 else:
                     patch_size = int(np.random.choice(patch_list, p=p_list))
 
+                if profile_lsc:
+                    sizes.append(patch_size)
                 batch_mul = batch_mul_dict[patch_size] #// batch_mul_dict[img_resolution]
                 images, labels = [], []
                 pfw_args = {}
@@ -300,8 +320,13 @@ def training_loop(
                     smoke_sizes.add(patch_size)
                     if not torch.isfinite(loss).all():
                         raise FloatingPointError(f'Nonfinite loss at patch {patch_size}')
+                if profile_lsc:
+                    record_phase('forward_and_loss')
                 training_stats.report('Loss/loss', loss)
                 loss.sum().mul(loss_scaling / batch_gpu_total / batch_mul).backward()
+
+                if profile_lsc:
+                    record_phase('backward')
 
         # Update weights.
         for g in optimizer.param_groups:
@@ -312,6 +337,8 @@ def training_loop(
             if param.grad is not None:
                 torch.nan_to_num(param.grad, nan=0, posinf=1e5, neginf=-1e5, out=param.grad)
         optimizer.step()
+        if profile_lsc:
+            record_phase('adam')
 
         # Update EMA.
         ema_halflife_nimg = ema_halflife_kimg * 1000
@@ -326,6 +353,26 @@ def training_loop(
             print(f'Smoke iteration {time.perf_counter() - iteration_start:.4f}s '
                   f'peak_allocated={torch.cuda.max_memory_allocated(device)/2**30:.3f} GiB '
                   f'covered={sorted(smoke_sizes)}')
+        if profile_lsc:
+            torch.cuda.synchronize(device)
+            record_phase('ema')
+            row = dict(iteration=len(profile_rows) + 1, sizes=sizes,
+                       seconds=time.perf_counter() - start,
+                       allocated_GiB=max(phase_peaks.values()), phase_allocated_GiB=phase_peaks,
+                       reserved_GiB=max(reserved))
+            profile_rows.append(row)
+            print(row, flush=True)
+            if len(profile_rows) >= 6 and {p for r in profile_rows[1:] for p in r['sizes']} == {16, 32, 64}:
+                with open(os.path.join(run_dir, 'lsc_profile.json'), 'w') as f:
+                    summary = dict(parameters=sum(p.numel() for p in net.parameters()),
+                                   peak_allocated_GiB=max(r['allocated_GiB'] for r in profile_rows),
+                                   peak_reserved_GiB=max(r['reserved_GiB'] for r in profile_rows),
+                                   steady_seconds_per_iteration=np.mean([r['seconds'] for r in profile_rows[1:]]))
+                    json.dump(dict(summary=summary, iterations=profile_rows), f, indent=2)
+                    print(summary, flush=True)
+                return
+            cur_nimg += int(batch_size * batch_mul_avg)
+            continue
         # Perform maintenance tasks once per tick.
         cur_nimg += int(batch_size * batch_mul_avg)
         done = (cur_nimg >= total_kimg * 1000)

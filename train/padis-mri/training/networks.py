@@ -102,6 +102,65 @@ class Conv2d(torch.nn.Module):
             x = x.add_(b.reshape(1, -1, 1, 1))
         return x
 
+@persistence.persistent_class
+class LocalStructureConv(Conv2d):
+    """Full channel-pair differential parameters for a non-resampling conv0."""
+
+    def __init__(self, in_channels, out_channels, branches, **kwargs):
+        super().__init__(in_channels, out_channels, kernel=3, **kwargs)
+        # 6 is a new configuration ID (LSC-DE), not a branch count.
+        # Keep historical IDs 3/4/5 and their exact parameter layouts.
+        if branches not in (3, 4, 5, 6):
+            raise ValueError(f"Invalid LSC variant {branches}")
+        if branches == 6:
+            # DEA-Net: VC + CDC + HDC + VDC + ADC.
+            # CDC/ADC use the same compact coefficient storage as LSC4/5.
+            sizes = dict(cdc=8, hdc=3, vdc=3, adc=8)
+        else:
+            sizes = dict(list(dict(fdc=4, sdc=4, cdc=8, adc=8).items())[:branches - 1])
+        self.coefficients = torch.nn.ParameterDict()
+        for name, size in sizes.items():
+            self.coefficients[name] = torch.nn.Parameter(
+                self.weight.new_zeros(out_channels, in_channels, size))
+
+    def difference_kernel(self, name):
+        coeff = self.coefficients[name]
+        if name in ("fdc", "sdc"):
+            a, b, c, d = coeff.unbind(-1)
+            if name == "fdc":
+                entries = (a, b, c, d, torch.zeros_like(a), -d, -c, -b, -a)
+            else:
+                entries = (a, b, c, d, -2 * coeff.sum(-1), d, c, b, a)
+            flat = torch.stack(entries, dim=-1)
+        elif name in ("hdc", "vdc"):
+            a, b, c = coeff.unbind(-1)
+            z = torch.zeros_like(a)
+            # Exact nonzero positions/signs from DEA-Net Conv2d_hd/vd.
+            if name == "hdc":
+                entries = (a, z, -a, b, z, -b, c, z, -c)
+            else:
+                entries = (a, b, c, z, z, z, -a, -b, -c)
+            flat = torch.stack(entries, dim=-1)
+        else:
+            center = -coeff.sum(-1, keepdim=True) if name == "cdc" else torch.zeros_like(coeff[..., :1])
+            flat = torch.cat((coeff[..., :4], center, coeff[..., 4:]), dim=-1)
+            if name == "adc":
+                flat = flat - flat[..., [3, 0, 1, 6, 4, 2, 7, 8, 5]]
+        return flat.reshape_as(self.weight)
+
+    def effective_weight(self):
+        weight = self.weight
+        for name in self.coefficients:
+            weight = weight + self.difference_kernel(name)
+        return weight
+
+    def forward(self, x):
+        y = torch.nn.functional.conv2d(x, self.effective_weight().to(x.dtype), padding=1)
+        if self.bias is not None:
+            y = y.add_(self.bias.to(x.dtype).reshape(1, -1, 1, 1))
+        return y
+
+
 #----------------------------------------------------------------------------
 # Group normalization.
 
@@ -158,12 +217,34 @@ def haar_merge(ll, high):
 
 
 @persistence.persistent_class
+class ContentGuidedAttention(torch.nn.Module):
+    """DEA-Net SA, CA and paired-channel PA; returns the modulated feature."""
+    def __init__(self, channels):
+        super().__init__()
+        self.sa = torch.nn.Conv2d(2, 1, 7, padding=3, padding_mode="reflect")
+        self.ca = torch.nn.Sequential(
+            torch.nn.AdaptiveAvgPool2d(1),
+            torch.nn.Conv2d(channels, channels // 8, 1),
+            torch.nn.ReLU(inplace=True),
+            torch.nn.Conv2d(channels // 8, channels, 1),
+        )
+        self.pa = torch.nn.Conv2d(2 * channels, channels, 7, padding=3,
+                                  padding_mode="reflect", groups=channels)
+
+    def forward(self, features):
+        spatial = torch.cat((features.mean(1, keepdim=True), features.max(1, keepdim=True).values), dim=1)
+        coarse = self.sa(spatial) + self.ca(features)
+        paired = torch.stack((features, coarse), dim=2).flatten(1, 2)
+        return features * self.pa(paired).sigmoid()
+
+
+@persistence.persistent_class
 class UNetBlock(torch.nn.Module):
     def __init__(self,
         in_channels, out_channels, emb_channels, up=False, down=False, attention=False,
         num_heads=None, channels_per_head=64, dropout=0, skip_scale=1, eps=1e-5,
         resample_filter=[1,1], resample_proj=False, adaptive_scale=True,
-        init=dict(), init_zero=dict(init_weight=0), init_attn=None,
+        init=dict(), init_zero=dict(init_weight=0), init_attn=None, lsc_branches=0,
     ):
         super().__init__()
         self.in_channels = in_channels
@@ -175,7 +256,11 @@ class UNetBlock(torch.nn.Module):
         self.adaptive_scale = adaptive_scale
 
         self.norm0 = GroupNorm(num_channels=in_channels, eps=eps)
-        self.conv0 = Conv2d(in_channels=in_channels, out_channels=out_channels, kernel=3, up=up, down=down, resample_filter=resample_filter, **init)
+        if lsc_branches:
+            assert not (up or down)
+            self.conv0 = LocalStructureConv(in_channels, out_channels, lsc_branches, **init)
+        else:
+            self.conv0 = Conv2d(in_channels=in_channels, out_channels=out_channels, kernel=3, up=up, down=down, resample_filter=resample_filter, **init)
         self.affine = Linear(in_features=emb_channels, out_features=out_channels*(2 if adaptive_scale else 1), **init)
         self.norm1 = GroupNorm(num_channels=out_channels, eps=eps)
         self.conv1 = Conv2d(in_channels=out_channels, out_channels=out_channels, kernel=3, **init_zero)
@@ -206,6 +291,8 @@ class UNetBlock(torch.nn.Module):
             x = silu(self.norm1(x.add_(params)))
 
         x = self.conv1(torch.nn.functional.dropout(x, p=self.dropout, training=self.training))
+        if hasattr(self, "cga"):
+            x = self.cga(x)
         x = x.add_(self.skip(orig if shortcut_input is None else shortcut_input) if self.skip is not None else orig)
         x = x * self.skip_scale
 
@@ -284,6 +371,8 @@ class SongUNet(torch.nn.Module):
         use_global_cross_attention = False,
         wdr = False,
         wdr_variant = None,
+        lsc_branches = 0,
+        decoder_cga = False,
     ):
         assert embedding_type in ['fourier', 'positional']
         assert encoder_type in ['standard', 'skip', 'residual']
@@ -364,7 +453,7 @@ class SongUNet(torch.nn.Module):
                 cin = cout
                 cout = model_channels * mult
                 attn = (res in attn_resolutions)
-                self.enc[f'{res}x{res}_block{idx}'] = UNetBlock(in_channels=cin, out_channels=cout, attention=attn, **block_kwargs)
+                self.enc[f'{res}x{res}_block{idx}'] = UNetBlock(in_channels=cin, out_channels=cout, attention=attn, lsc_branches=lsc_branches, **block_kwargs)
         skips = [block.out_channels for name, block in self.enc.items() if 'aux' not in name]
 
         # Decoder.
@@ -395,12 +484,30 @@ class SongUNet(torch.nn.Module):
                 cin = cout + skips.pop()
                 cout = model_channels * mult
                 attn = (idx == depths[level] and res in attn_resolutions)
-                self.dec[f'{res}x{res}_block{idx}'] = UNetBlock(in_channels=cin, out_channels=cout, attention=attn, **block_kwargs)
+                self.dec[f'{res}x{res}_block{idx}'] = UNetBlock(in_channels=cin, out_channels=cout, attention=attn, lsc_branches=lsc_branches, **block_kwargs)
             if decoder_type == 'skip' or level == 0:
                 if decoder_type == 'skip' and level < len(channel_mult) - 1:
                     self.dec[f'{res}x{res}_aux_up'] = Conv2d(in_channels=out_channels, out_channels=out_channels, kernel=0, up=True, resample_filter=resample_filter)
                 self.dec[f'{res}x{res}_aux_norm'] = GroupNorm(num_channels=cout, eps=1e-6)
                 self.dec[f'{res}x{res}_aux_conv'] = Conv2d(in_channels=cout, out_channels=out_channels, kernel=3, **init_zero)
+
+        if decoder_cga:
+            # Both the training (LSC3) and deployed (fused conv0) models use these modules.
+            with torch.random.fork_rng(devices=[]):
+                for level in (1, 0):
+                    res = img_resolution >> level
+                    name = f"{res}x{res}_block{depths[level]}"
+                    block = self.dec[name]
+                    block.cga = ContentGuidedAttention(block.out_channels)
+                    print(f"CGA dec.{name}.cga ({block.out_channels} channels)")
+
+        if lsc_branches:
+            layers = [(name, m) for name, m in self.named_modules() if isinstance(m, LocalStructureConv)]
+            assert len(layers) == sum(2 * n + 1 for n in depths)
+            for name, m in layers:
+                label = 'LSC-DE' if lsc_branches == 6 else f'LSC{lsc_branches}'
+                print(f"{label} {name} {m.in_channels} -> {m.out_channels}")
+            print(f"LSC layers: {len(layers)}, SongUNet parameters: {sum(p.numel() for p in self.parameters())}")
 
         if use_global_cross_attention:
             self.global_cross_attn = GlobalCrossAttention()

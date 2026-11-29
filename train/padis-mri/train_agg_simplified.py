@@ -273,6 +273,8 @@ def run_sampler_audit(
 @click.option('--hash_channels', help='Number of hash embedding outputs', metavar='INT', type=int, default=1,
               show_default=True)
 @click.option('--pad_width', help='Width on all sides of zero padding', metavar='INT', type=int, required=True)
+@click.option('--decoder-cga', is_flag=True, help='Use two decoder CGAs with E0-LSC3')
+@click.option('--lsc-branches', type=click.Choice(['0', '3', '4', '5', '6']), default='0', help='0=plain; 3/4/5=historical LSC; 6=LSC-DE (five branches)')
 @click.option('--patch-list', help='Comma-separated patch sizes, e.g. 96,192,384', type=str)
 @click.option('--patch-probs', help='Comma-separated probabilities for patch sizes, e.g. 0.2,0.3,0.5', type=str)
 # Main options.
@@ -470,6 +472,14 @@ def main(**kwargs):
         # c.network_kwargs.augment_dim = 6
     if opts.implicit_mlp:
         c.network_kwargs.implicit_mlp = True
+    if opts.decoder_cga:
+        if opts.lsc_branches != '3':
+            raise click.UsageError('--decoder-cga requires --lsc-branches=3')
+        c.network_kwargs.decoder_cga = True
+    if int(opts.lsc_branches):
+        if opts.arch != 'ddpmpp' or opts.precond != 'pedm' or opts.wdr_variant is not None:
+            raise click.ClickException('LSC requires ddpmpp, pedm and the original SongUNet topology')
+        c.network_kwargs.lsc_branches = int(opts.lsc_branches)
     if opts.wdr_variant is not None:
         if c.network_kwargs.model_type != 'SongUNet':
             raise click.UsageError('--wdr-variant requires SongUNet')
@@ -568,7 +578,25 @@ def main(**kwargs):
         dnnlib.util.Logger(file_name=os.path.join(c.run_dir, 'log.txt'), file_mode='a', should_flush=True)
 
     # Train.
-    training_loop.training_loop(**c)
+    if opts.decoder_cga and os.getenv('PADIS_LSC_PROFILE') == '1':
+        seen = set()
+
+        def trace_patch_batch(module, inputs):
+            if type(module).__name__ == 'Patch_EDMPrecond' and torch.is_grad_enabled():
+                shape = tuple(inputs[0].shape)
+                if shape not in seen:
+                    print(f'Observed E0 training input (B,C,H,W): {shape}', flush=True)
+                    seen.add(shape)
+                if len(seen) == 3:
+                    handle.remove()
+
+        handle = torch.nn.modules.module.register_module_forward_pre_hook(trace_patch_batch)
+        try:
+            training_loop.training_loop(**c)
+        finally:
+            handle.remove()
+    else:
+        training_loop.training_loop(**c)
 
 
 # ----------------------------------------------------------------------------
