@@ -257,6 +257,13 @@ def training_loop(
         initial_branches = {k: p.detach().cpu().clone() for k, p in net.named_parameters()
                             if network_kwargs.get('lsc_gr') and '.branches.' in k}
 
+    bss_profile = profile_lsc and network_kwargs.get('balanced_lsc', False)
+    if bss_profile:
+        for name, block in net.named_modules():
+            if getattr(getattr(block, 'conv0', None), 'balanced_lsc', False):
+                for key in ('conv0.coefficients.fdc', 'conv0.coefficients.sdc', 'affine.weight'):
+                    initial_branches[name+'.'+key] = block.get_parameter(key).detach().cpu().clone()
+
     tracked = {}
     if profile_lsc and network_kwargs.get('na_lsc'):
         first = next(m for m in net.modules() if hasattr(m, 'noise_affine'))
@@ -345,7 +352,7 @@ def training_loop(
         # Update weights.
         for g in optimizer.param_groups:
             g['lr'] = optimizer_kwargs['lr'] * min(cur_nimg / max(lr_rampup_kimg * 1000, 1e-8), 1)
-        if smoke and not torch.stack([p.grad.isfinite().all() for p in net.parameters() if p.grad is not None]).all():
+        if (smoke or bss_profile) and not torch.stack([p.grad.isfinite().all() for p in net.parameters() if p.grad is not None]).all():
             raise FloatingPointError('Nonfinite accumulated gradient before optimizer step')
         for param in net.parameters():
             if param.grad is not None:
@@ -397,6 +404,8 @@ def training_loop(
                                 if torch.equal(value, model.get_parameter(k).detach().cpu())]
                     json.dump(dict(summary=summary, iterations=profile_rows), f, indent=2)
                     print(summary, flush=True)
+                if bss_profile and (len(initial_branches) != 81 or summary['net_unchanged_branch_tensors']):
+                    raise RuntimeError('BSS profile: missing or unchanged parameters; see lsc_profile.json')
                 return
             cur_nimg += int(batch_size * batch_mul_avg)
             continue

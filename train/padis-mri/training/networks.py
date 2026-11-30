@@ -106,8 +106,9 @@ class Conv2d(torch.nn.Module):
 class LocalStructureConv(Conv2d):
     """Full channel-pair differential parameters for a non-resampling conv0."""
 
-    def __init__(self, in_channels, out_channels, branches, **kwargs):
+    def __init__(self, in_channels, out_channels, branches, balanced_lsc=False, **kwargs):
         super().__init__(in_channels, out_channels, kernel=3, **kwargs)
+        self.balanced_lsc = balanced_lsc
         # 6 is a new configuration ID (LSC-DE), not a branch count.
         # Keep historical IDs 3/4/5 and their exact parameter layouts.
         if branches not in (3, 4, 5, 6):
@@ -125,6 +126,8 @@ class LocalStructureConv(Conv2d):
 
     def difference_kernel(self, name):
         coeff = self.coefficients[name]
+        if name == "sdc" and getattr(self, "balanced_lsc", False):
+            coeff = coeff - (2.0 / 3.0) * coeff.mean(dim=-1, keepdim=True)
         if name in ("fdc", "sdc"):
             a, b, c, d = coeff.unbind(-1)
             if name == "fdc":
@@ -380,7 +383,7 @@ class UNetBlock(torch.nn.Module):
         in_channels, out_channels, emb_channels, up=False, down=False, attention=False,
         num_heads=None, channels_per_head=64, dropout=0, skip_scale=1, eps=1e-5,
         resample_filter=[1,1], resample_proj=False, adaptive_scale=True,
-        init=dict(), init_zero=dict(init_weight=0), init_attn=None, lsc_branches=0, lsc_gr=False, gr_fused=False, na_lsc=False,
+        init=dict(), init_zero=dict(init_weight=0), init_attn=None, lsc_branches=0, lsc_gr=False, gr_fused=False, na_lsc=False, balanced_lsc=False,
     ):
         super().__init__()
         self.in_channels = in_channels
@@ -400,7 +403,7 @@ class UNetBlock(torch.nn.Module):
             self.conv0 = NoiseAdaptiveLocalStructureConv(in_channels, out_channels, emb_channels, **init)
         elif lsc_branches:
             assert not (up or down)
-            self.conv0 = LocalStructureConv(in_channels, out_channels, lsc_branches, **init)
+            self.conv0 = LocalStructureConv(in_channels, out_channels, lsc_branches, balanced_lsc=balanced_lsc, **init)
         else:
             self.conv0 = Conv2d(in_channels=in_channels, out_channels=out_channels, kernel=3, up=up, down=down, resample_filter=resample_filter, **init)
         self.affine = Linear(in_features=emb_channels, out_features=out_channels*(2 if adaptive_scale else 1), **init)
@@ -525,7 +528,13 @@ class SongUNet(torch.nn.Module):
         lsc_gr = False,
         gr_fused = False,
         na_lsc = False,
+        balanced_lsc = False,
+        lsc_scale_shift = False,
     ):
+        if balanced_lsc and (lsc_branches != 3 or not lsc_scale_shift):
+            raise ValueError("Balanced-LSC requires three branches and scale-shift")
+        if lsc_scale_shift and (na_lsc or decoder_cga or lsc_gr or gr_fused or wdr or wdr_variant or use_global_cross_attention):
+            raise ValueError("BSS-LSC requires the standalone backbone")
         if na_lsc and (lsc_branches or decoder_cga or lsc_gr or gr_fused or wdr or wdr_variant or use_global_cross_attention):
             raise ValueError("NA-LSC requires the standalone SongUNet configuration")
         assert embedding_type in ['fourier', 'positional']
@@ -544,6 +553,8 @@ class SongUNet(torch.nn.Module):
             resample_filter=resample_filter, resample_proj=True, adaptive_scale=False,
             init=init, init_zero=init_zero, init_attn=init_attn,
         )
+
+        ordinary_kwargs = dict(block_kwargs, adaptive_scale=lsc_scale_shift, balanced_lsc=balanced_lsc)
 
         # Mapping.
         self.map_noise = PositionalEmbedding(num_channels=noise_channels, endpoint=True) if embedding_type == 'positional' else FourierEmbedding(num_channels=noise_channels)
@@ -607,7 +618,7 @@ class SongUNet(torch.nn.Module):
                 cin = cout
                 cout = model_channels * mult
                 attn = (res in attn_resolutions)
-                self.enc[f'{res}x{res}_block{idx}'] = UNetBlock(in_channels=cin, out_channels=cout, attention=attn, na_lsc=na_lsc, lsc_branches=lsc_branches, lsc_gr=lsc_gr, gr_fused=gr_fused, **block_kwargs)
+                self.enc[f'{res}x{res}_block{idx}'] = UNetBlock(in_channels=cin, out_channels=cout, attention=attn, na_lsc=na_lsc, lsc_branches=lsc_branches, lsc_gr=lsc_gr, gr_fused=gr_fused, **ordinary_kwargs)
         skips = [block.out_channels for name, block in self.enc.items() if 'aux' not in name]
 
         # Decoder.
@@ -638,7 +649,7 @@ class SongUNet(torch.nn.Module):
                 cin = cout + skips.pop()
                 cout = model_channels * mult
                 attn = (idx == depths[level] and res in attn_resolutions)
-                self.dec[f'{res}x{res}_block{idx}'] = UNetBlock(in_channels=cin, out_channels=cout, attention=attn, na_lsc=na_lsc, lsc_branches=lsc_branches, lsc_gr=lsc_gr, gr_fused=gr_fused, **block_kwargs)
+                self.dec[f'{res}x{res}_block{idx}'] = UNetBlock(in_channels=cin, out_channels=cout, attention=attn, na_lsc=na_lsc, lsc_branches=lsc_branches, lsc_gr=lsc_gr, gr_fused=gr_fused, **ordinary_kwargs)
             if decoder_type == 'skip' or level == 0:
                 if decoder_type == 'skip' and level < len(channel_mult) - 1:
                     self.dec[f'{res}x{res}_aux_up'] = Conv2d(in_channels=out_channels, out_channels=out_channels, kernel=0, up=True, resample_filter=resample_filter)

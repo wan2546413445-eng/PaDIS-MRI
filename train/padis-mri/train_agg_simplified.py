@@ -273,6 +273,8 @@ def run_sampler_audit(
 @click.option('--hash_channels', help='Number of hash embedding outputs', metavar='INT', type=int, default=1,
               show_default=True)
 @click.option('--pad_width', help='Width on all sides of zero padding', metavar='INT', type=int, required=True)
+@click.option('--balanced-lsc', is_flag=True, help='Balance SDC coefficients in LSC3')
+@click.option('--lsc-scale-shift', is_flag=True, help='Use scale-shift in ordinary BSS-LSC blocks')
 @click.option('--na-lsc', is_flag=True, help='Noise-adaptive LSC3 in ordinary blocks')
 @click.option('--lsc-gr', is_flag=True, help='Structured gradients and inner residuals in ordinary SongUNet blocks')
 @click.option('--decoder-cga', is_flag=True, help='Use two decoder CGAs with E0-LSC3')
@@ -474,6 +476,12 @@ def main(**kwargs):
         # c.network_kwargs.augment_dim = 6
     if opts.implicit_mlp:
         c.network_kwargs.implicit_mlp = True
+    if opts.balanced_lsc or opts.lsc_scale_shift:
+        if not (opts.balanced_lsc and opts.lsc_scale_shift and opts.lsc_branches == '3'):
+            raise click.UsageError('BSS-LSC requires --balanced-lsc --lsc-scale-shift --lsc-branches=3')
+        if opts.na_lsc or opts.lsc_gr or opts.decoder_cga or opts.wdr_variant or opts.agg_rho or opts.agg_gamma:
+            raise click.UsageError('BSS-LSC requires standalone E0 with AGG rho=gamma=0')
+        c.network_kwargs.update(balanced_lsc=True, lsc_scale_shift=True)
     if opts.na_lsc:
         if (opts.lsc_gr or opts.decoder_cga or opts.lsc_branches != '0' or opts.wdr_variant
                 or opts.arch != 'ddpmpp' or opts.precond != 'pedm'):
@@ -589,7 +597,7 @@ def main(**kwargs):
         dnnlib.util.Logger(file_name=os.path.join(c.run_dir, 'log.txt'), file_mode='a', should_flush=True)
 
     # Train.
-    if (opts.decoder_cga or opts.lsc_gr or opts.na_lsc) and os.getenv('PADIS_LSC_PROFILE') == '1':
+    if (opts.decoder_cga or opts.lsc_gr or opts.na_lsc or opts.balanced_lsc) and os.getenv('PADIS_LSC_PROFILE') == '1':
         seen = set()
 
         def trace_patch_batch(module, inputs):

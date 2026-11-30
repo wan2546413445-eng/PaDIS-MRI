@@ -15,6 +15,11 @@ def fuse(ema):
     branches = kwargs.pop("lsc_branches", 0)
     if branches not in (3, 4, 5, 6):
         raise ValueError("Expected an unfused LSC EMA")
+    # Only remove the training-time kernel parameterization. Keep lsc_scale_shift
+    # in the deployment constructor so strict loading restores every EMA affine.
+    if kwargs.pop("balanced_lsc", False):
+        if branches != 3 or not kwargs.get("lsc_scale_shift"):
+            raise ValueError("Invalid BSS-LSC EMA configuration")
     if kwargs.get("decoder_cga"):
         if branches != 3 or sum(name.endswith(".cga") for name, _ in ema.named_modules()) != 2:
             raise ValueError("Expected LSC3 and both decoder CGAs in the EMA")
