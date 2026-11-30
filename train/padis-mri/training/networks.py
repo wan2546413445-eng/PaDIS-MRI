@@ -162,6 +162,107 @@ class LocalStructureConv(Conv2d):
 
 
 #----------------------------------------------------------------------------
+# Deployment state is scoped to a live model, outside its pickle/state_dict.
+from contextvars import ContextVar
+from weakref import WeakKeyDictionary
+
+_na_cache = WeakKeyDictionary()
+_active_weights = ContextVar("na_lsc_active_weights", default=None)
+
+
+@persistence.persistent_class
+class NoiseAdaptiveLocalStructureConv(LocalStructureConv):
+    def __init__(self, in_channels, out_channels, emb_channels, **kwargs):
+        super().__init__(in_channels, out_channels, 3, **kwargs)
+        with torch.random.fork_rng(devices=[]):
+            self.noise_affine = Linear(emb_channels, 2, init_mode='xavier_uniform')
+
+    def effective_weight(self):
+        raise RuntimeError("NA-LSC requires a noise embedding for deployment")
+
+    def conditioned_weight(self, coeff):
+        a, b = coeff.reshape(2).unbind()
+        return self.weight + a * self.difference_kernel('fdc') + b * self.difference_kernel('sdc')
+
+    def forward(self, x, emb):
+        conv = torch.nn.functional.conv2d
+        cache = _active_weights.get()
+        bias = self.bias.to(x.dtype) if self.bias is not None else None
+        if cache is not None:
+            weights = cache['weights']
+            if self not in weights:
+                with torch.no_grad():
+                    weights[self] = self.conditioned_weight(1 + self.noise_affine(emb[:1])).to(x.dtype)
+                cache['builds'] += 1
+            else:
+                cache['hits'] += 1
+            return conv(x, weights[self], bias, padding=1)
+        coeff = 1 + self.noise_affine(emb)
+        a, b = coeff.to(x.dtype).unbind(1)
+        fdc = self.difference_kernel('fdc').to(x.dtype)
+        sdc = self.difference_kernel('sdc').to(x.dtype)
+        weight = self.weight.to(x.dtype)
+        backend = os.getenv('PADIS_NA_BACKEND', 'response')
+        if backend == 'grouped':
+            batch, cin, h, w = x.shape
+            a = a.expand(batch).reshape(-1, 1, 1, 1, 1)
+            b = b.expand(batch).reshape_as(a)
+            kernels = weight + a * fdc + b * sdc
+            y = conv(x.reshape(1, batch * cin, h, w), kernels.flatten(0, 1),
+                     padding=1, groups=batch).reshape(batch, -1, h, w)
+            return y if bias is None else y + bias.view(1, -1, 1, 1)
+        if backend != 'response':
+            raise ValueError(f"Unknown NA-LSC backend {backend}")
+        return (conv(x, weight, bias, padding=1)
+                + a.reshape(-1, 1, 1, 1) * conv(x, fdc, padding=1)
+                + b.reshape(-1, 1, 1, 1) * conv(x, sdc, padding=1))
+
+
+def na_cache_stats(net):
+    state = _na_cache.get(net, {})
+    weights = state.get('weights', {})
+    return dict(cache_build_count=state.get('builds', 0), cache_hit_count=state.get('hits', 0),
+                cache_sigma_levels=state.get('levels', []),
+                cache_memory_bytes=sum(w.numel() * w.element_size() for w in weights.values()))
+
+
+def _report_na_final(state, device):
+    weights = state.get('weights', {})
+    print(dict(cache_build_count=state['builds'], cache_hit_count=state['hits'],
+               cache_sigma_levels=state['levels'],
+               cache_memory_bytes=sum(w.numel()*w.element_size() for w in weights.values()),
+               peak_allocated_bytes=torch.cuda.max_memory_allocated(device) if device.type=='cuda' else 0,
+               peak_reserved_bytes=torch.cuda.max_memory_reserved(device) if device.type=='cuda' else 0),
+          flush=True)
+
+
+def na_level_weights(net, sigma, dtype, class_labels, kwargs):
+    if (net.training or sigma.requires_grad or class_labels is not None or any(v is not None for v in kwargs.values())
+            or any(p.requires_grad for p in net.parameters())):
+        _na_cache.pop(net, None)
+        return None
+    # Read the noise condition once per network call, including expanded patch batches.
+    values = sigma.detach().reshape(-1)
+    if values.numel() > 1 and not torch.equal(values, values[:1].expand_as(values)):
+        return None
+    level = values[0].item()
+    versions = tuple((id(p), p._version) for p in net.parameters())
+    key = (level, sigma.device, dtype, versions)
+    state = _na_cache.get(net)
+    if state is None:
+        state = _na_cache[net] = dict(builds=0, hits=0, levels=[])
+        if os.getenv('PADIS_NA_STATS') == '1':
+            from weakref import finalize
+            # Only counters and child modules are retained, never the parent model.
+            finalize(net, _report_na_final, state, sigma.device)
+    if key != state.get('key'):
+        if state.get('weights') and os.getenv('PADIS_NA_STATS') == '1':
+            print('NA-LSC cache', na_cache_stats(net), flush=True)
+        state.update(weights={}, key=key)
+        state['levels'].append(level)
+    return state
+
+
 # Group normalization.
 
 @persistence.persistent_class
@@ -217,6 +318,41 @@ def haar_merge(ll, high):
 
 
 @persistence.persistent_class
+class GradientBranch(torch.nn.Module):
+    def __init__(self, cin, cout, mask):
+        super().__init__()
+        self.mapping = torch.nn.Conv2d(cin, cout, 1, bias=False).weight
+        self.scale = torch.nn.Parameter(torch.randn(cout, 1, 1, 1) * 1e-3)
+        self.bias = torch.nn.Parameter(torch.randn(cout) * 1e-3)
+        self.register_buffer('mask', torch.tensor(mask, dtype=torch.float32).reshape(1, 1, 3, 3))
+
+
+@persistence.persistent_class
+class GradientStructureConv(Conv2d):
+    def __init__(self, cin, cout, **init):
+        super().__init__(cin, cout, kernel=3, **init)
+        masks = dict(sobel_x=[1,0,-1,2,0,-2,1,0,-1],
+                     sobel_y=[1,2,1,0,0,0,-1,-2,-1],
+                     laplacian=[0,1,0,1,-4,1,0,1,0])
+        self.branches = torch.nn.ModuleDict({
+            name: GradientBranch(cin, cout, mask) for name, mask in masks.items()
+        })
+
+    def effective_parameters(self):
+        weight, bias = self.weight, self.bias
+        for branch in self.branches.values():
+            weight = weight + (branch.scale * branch.mapping) * branch.mask
+            bias = bias + branch.bias
+        return weight, bias
+
+    def forward(self, x):
+        weight, bias = self.effective_parameters()
+        # Match PaDIS Conv2d's bias arithmetic, including during DPS.
+        y = torch.nn.functional.conv2d(x, weight.to(x.dtype), padding=1)
+        return y.add_(bias.to(x.dtype).reshape(1, -1, 1, 1))
+
+
+@persistence.persistent_class
 class ContentGuidedAttention(torch.nn.Module):
     """DEA-Net SA, CA and paired-channel PA; returns the modulated feature."""
     def __init__(self, channels):
@@ -244,7 +380,7 @@ class UNetBlock(torch.nn.Module):
         in_channels, out_channels, emb_channels, up=False, down=False, attention=False,
         num_heads=None, channels_per_head=64, dropout=0, skip_scale=1, eps=1e-5,
         resample_filter=[1,1], resample_proj=False, adaptive_scale=True,
-        init=dict(), init_zero=dict(init_weight=0), init_attn=None, lsc_branches=0,
+        init=dict(), init_zero=dict(init_weight=0), init_attn=None, lsc_branches=0, lsc_gr=False, gr_fused=False, na_lsc=False,
     ):
         super().__init__()
         self.in_channels = in_channels
@@ -256,7 +392,13 @@ class UNetBlock(torch.nn.Module):
         self.adaptive_scale = adaptive_scale
 
         self.norm0 = GroupNorm(num_channels=in_channels, eps=eps)
-        if lsc_branches:
+        if lsc_gr:
+            self.inner_residual = True
+        if lsc_gr and not gr_fused:
+            self.conv0 = GradientStructureConv(in_channels, out_channels, **init)
+        elif na_lsc:
+            self.conv0 = NoiseAdaptiveLocalStructureConv(in_channels, out_channels, emb_channels, **init)
+        elif lsc_branches:
             assert not (up or down)
             self.conv0 = LocalStructureConv(in_channels, out_channels, lsc_branches, **init)
         else:
@@ -281,7 +423,7 @@ class UNetBlock(torch.nn.Module):
         if getattr(self, 'wavelet_main', False):
             ll, detail = haar_split(x)
             x = torch.cat((ll * 0.5, detail), dim=1)
-        x = self.conv0(x)
+        x = self.conv0(x, emb) if isinstance(self.conv0, NoiseAdaptiveLocalStructureConv) else self.conv0(x)
 
         params = self.affine(emb).unsqueeze(2).unsqueeze(3).to(x.dtype)
         if self.adaptive_scale:
@@ -290,10 +432,17 @@ class UNetBlock(torch.nn.Module):
         else:
             x = silu(self.norm1(x.add_(params)))
 
+        shortcut = None
+        if getattr(self, 'inner_residual', False):
+            shortcut = self.skip(orig if shortcut_input is None else shortcut_input) if self.skip is not None else orig
+            x = x + shortcut
         x = self.conv1(torch.nn.functional.dropout(x, p=self.dropout, training=self.training))
         if hasattr(self, "cga"):
             x = self.cga(x)
-        x = x.add_(self.skip(orig if shortcut_input is None else shortcut_input) if self.skip is not None else orig)
+        if shortcut is None:
+            x = x.add_(self.skip(orig if shortcut_input is None else shortcut_input) if self.skip is not None else orig)
+        else:
+            x = x + shortcut
         x = x * self.skip_scale
 
         if self.num_heads:
@@ -373,7 +522,12 @@ class SongUNet(torch.nn.Module):
         wdr_variant = None,
         lsc_branches = 0,
         decoder_cga = False,
+        lsc_gr = False,
+        gr_fused = False,
+        na_lsc = False,
     ):
+        if na_lsc and (lsc_branches or decoder_cga or lsc_gr or gr_fused or wdr or wdr_variant or use_global_cross_attention):
+            raise ValueError("NA-LSC requires the standalone SongUNet configuration")
         assert embedding_type in ['fourier', 'positional']
         assert encoder_type in ['standard', 'skip', 'residual']
         assert decoder_type in ['standard', 'skip']
@@ -453,7 +607,7 @@ class SongUNet(torch.nn.Module):
                 cin = cout
                 cout = model_channels * mult
                 attn = (res in attn_resolutions)
-                self.enc[f'{res}x{res}_block{idx}'] = UNetBlock(in_channels=cin, out_channels=cout, attention=attn, lsc_branches=lsc_branches, **block_kwargs)
+                self.enc[f'{res}x{res}_block{idx}'] = UNetBlock(in_channels=cin, out_channels=cout, attention=attn, na_lsc=na_lsc, lsc_branches=lsc_branches, lsc_gr=lsc_gr, gr_fused=gr_fused, **block_kwargs)
         skips = [block.out_channels for name, block in self.enc.items() if 'aux' not in name]
 
         # Decoder.
@@ -484,7 +638,7 @@ class SongUNet(torch.nn.Module):
                 cin = cout + skips.pop()
                 cout = model_channels * mult
                 attn = (idx == depths[level] and res in attn_resolutions)
-                self.dec[f'{res}x{res}_block{idx}'] = UNetBlock(in_channels=cin, out_channels=cout, attention=attn, lsc_branches=lsc_branches, **block_kwargs)
+                self.dec[f'{res}x{res}_block{idx}'] = UNetBlock(in_channels=cin, out_channels=cout, attention=attn, na_lsc=na_lsc, lsc_branches=lsc_branches, lsc_gr=lsc_gr, gr_fused=gr_fused, **block_kwargs)
             if decoder_type == 'skip' or level == 0:
                 if decoder_type == 'skip' and level < len(channel_mult) - 1:
                     self.dec[f'{res}x{res}_aux_up'] = Conv2d(in_channels=out_channels, out_channels=out_channels, kernel=0, up=True, resample_filter=resample_filter)
@@ -511,6 +665,11 @@ class SongUNet(torch.nn.Module):
 
         if use_global_cross_attention:
             self.global_cross_attn = GlobalCrossAttention()
+
+    def noise_embedding(self, noise_labels):
+        emb = self.map_noise(noise_labels)
+        emb = emb.reshape(emb.shape[0], 2, -1).flip(1).reshape_as(emb)
+        return silu(self.map_layer1(silu(self.map_layer0(emb))))
 
     def forward(self, x, noise_labels, class_labels, augment_labels=None, global_kv=None):
         if global_kv is not None and not hasattr(self, 'global_cross_attn'):
@@ -946,6 +1105,9 @@ class Patch_EDMPrecond(torch.nn.Module):
             model_class = globals()[model_type]
         self.model = model_class(img_resolution=img_resolution, in_channels=img_channels, out_channels=self.out_channels, label_dim=label_dim, **model_kwargs)
 
+    def na_cache_stats(self):
+        return na_cache_stats(self)
+
     def forward(self, x, sigma, x_pos=None, class_labels=None, force_fp32=False, **model_kwargs):
         #输入noisy patch和sigma
         x = x.to(torch.float32)
@@ -959,7 +1121,15 @@ class Patch_EDMPrecond(torch.nn.Module):
         c_noise = sigma.log() / 4
         #把 noisy patch 缩放后，和位置编码拼起来，送进 U-Net
         x_in = torch.cat([c_in * x, x_pos], dim=1) if x_pos is not None else c_in * x
-        F_x = self.model((x_in).to(dtype), c_noise.flatten(), class_labels=class_labels, **model_kwargs)
+        if getattr(self, 'na_deployed', False):
+            weights = na_level_weights(self, sigma, dtype, class_labels, model_kwargs)
+            token = _active_weights.set(weights)
+            try:
+                F_x = self.model(x_in.to(dtype), c_noise.flatten(), class_labels=class_labels, **model_kwargs)
+            finally:
+                _active_weights.reset(token)
+        else:
+            F_x = self.model((x_in).to(dtype), c_noise.flatten(), class_labels=class_labels, **model_kwargs)
         assert F_x.dtype == dtype
         #把 U-Net 输出 F_x 和原始 noisy patch x 混合，得到 denoised patch
         D_x = c_skip * x + c_out * F_x.to(torch.float32)

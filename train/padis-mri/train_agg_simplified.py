@@ -273,6 +273,8 @@ def run_sampler_audit(
 @click.option('--hash_channels', help='Number of hash embedding outputs', metavar='INT', type=int, default=1,
               show_default=True)
 @click.option('--pad_width', help='Width on all sides of zero padding', metavar='INT', type=int, required=True)
+@click.option('--na-lsc', is_flag=True, help='Noise-adaptive LSC3 in ordinary blocks')
+@click.option('--lsc-gr', is_flag=True, help='Structured gradients and inner residuals in ordinary SongUNet blocks')
 @click.option('--decoder-cga', is_flag=True, help='Use two decoder CGAs with E0-LSC3')
 @click.option('--lsc-branches', type=click.Choice(['0', '3', '4', '5', '6']), default='0', help='0=plain; 3/4/5=historical LSC; 6=LSC-DE (five branches)')
 @click.option('--patch-list', help='Comma-separated patch sizes, e.g. 96,192,384', type=str)
@@ -472,6 +474,15 @@ def main(**kwargs):
         # c.network_kwargs.augment_dim = 6
     if opts.implicit_mlp:
         c.network_kwargs.implicit_mlp = True
+    if opts.na_lsc:
+        if (opts.lsc_gr or opts.decoder_cga or opts.lsc_branches != '0' or opts.wdr_variant
+                or opts.arch != 'ddpmpp' or opts.precond != 'pedm'):
+            raise click.UsageError('--na-lsc requires standalone ddpmpp/pedm')
+        c.network_kwargs.na_lsc = True
+    if opts.lsc_gr:
+        if opts.lsc_branches != '0' or opts.decoder_cga or opts.wdr_variant is not None or opts.arch != 'ddpmpp' or opts.precond != 'pedm':
+            raise click.UsageError('--lsc-gr requires the standalone ddpmpp/pedm backbone')
+        c.network_kwargs.lsc_gr = True
     if opts.decoder_cga:
         if opts.lsc_branches != '3':
             raise click.UsageError('--decoder-cga requires --lsc-branches=3')
@@ -578,7 +589,7 @@ def main(**kwargs):
         dnnlib.util.Logger(file_name=os.path.join(c.run_dir, 'log.txt'), file_mode='a', should_flush=True)
 
     # Train.
-    if opts.decoder_cga and os.getenv('PADIS_LSC_PROFILE') == '1':
+    if (opts.decoder_cga or opts.lsc_gr or opts.na_lsc) and os.getenv('PADIS_LSC_PROFILE') == '1':
         seen = set()
 
         def trace_patch_batch(module, inputs):

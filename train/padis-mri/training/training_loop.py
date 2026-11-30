@@ -188,8 +188,12 @@ def training_loop(
                 raise ValueError('Use the original training snapshot for resume or transfer')
         if dist.get_rank() == 0:
             torch.distributed.barrier() # other ranks follow
-        misc.copy_params_and_buffers(src_module=data['ema'], dst_module=net, require_all=False)
-        misc.copy_params_and_buffers(src_module=data['ema'], dst_module=ema, require_all=False)
+        if network_kwargs.get('na_lsc'):
+            net.load_state_dict(data['ema'].state_dict(), strict=True)
+            ema.load_state_dict(data['ema'].state_dict(), strict=True)
+        else:
+            misc.copy_params_and_buffers(src_module=data['ema'], dst_module=net, require_all=False)
+            misc.copy_params_and_buffers(src_module=data['ema'], dst_module=ema, require_all=False)
         del data # conserve memory
     if resume_state_dump:
         dist.print0(f'Loading training state from "{resume_state_dump}"...')
@@ -248,6 +252,16 @@ def training_loop(
     smoke = os.environ.get('PADIS_GT_SMOKE') == '1'
     profile_lsc = os.getenv('PADIS_LSC_PROFILE') == '1'
     profile_rows = []
+    if profile_lsc:
+        init_peak = torch.cuda.max_memory_allocated(device) / 2**30
+        initial_branches = {k: p.detach().cpu().clone() for k, p in net.named_parameters()
+                            if network_kwargs.get('lsc_gr') and '.branches.' in k}
+
+    tracked = {}
+    if profile_lsc and network_kwargs.get('na_lsc'):
+        first = next(m for m in net.modules() if hasattr(m, 'noise_affine'))
+        tracked = dict(fdc=first.coefficients['fdc'], sdc=first.coefficients['sdc'],
+                       noise_affine=first.noise_affine.weight)
 
     def record_phase(phase):
         peak = torch.cuda.max_memory_allocated(device) / 2**30
@@ -336,6 +350,7 @@ def training_loop(
         for param in net.parameters():
             if param.grad is not None:
                 torch.nan_to_num(param.grad, nan=0, posinf=1e5, neginf=-1e5, out=param.grad)
+        before = {k: p.detach().clone() for k, p in tracked.items()}
         optimizer.step()
         if profile_lsc:
             record_phase('adam')
@@ -360,6 +375,9 @@ def training_loop(
                        seconds=time.perf_counter() - start,
                        allocated_GiB=max(phase_peaks.values()), phase_allocated_GiB=phase_peaks,
                        reserved_GiB=max(reserved))
+            for k, p in tracked.items():
+                row[k + '_grad_norm'] = None if p.grad is None else p.grad.norm().item()
+                row[k + '_parameter_delta_norm'] = (p.detach() - before[k]).norm().item()
             profile_rows.append(row)
             print(row, flush=True)
             if len(profile_rows) >= 6 and {p for r in profile_rows[1:] for p in r['sizes']} == {16, 32, 64}:
@@ -368,6 +386,15 @@ def training_loop(
                                    peak_allocated_GiB=max(r['allocated_GiB'] for r in profile_rows),
                                    peak_reserved_GiB=max(r['reserved_GiB'] for r in profile_rows),
                                    steady_seconds_per_iteration=np.mean([r['seconds'] for r in profile_rows[1:]]))
+                    summary.update(init_peak_allocated_GiB=init_peak,
+                                   steady_allocated_GiB=max(r['allocated_GiB'] for r in profile_rows[1:]),
+                                   steady_reserved_GiB=max(r['reserved_GiB'] for r in profile_rows[1:]),
+                                   steady_sec_per_kimg=summary['steady_seconds_per_iteration'] * 1000 / int(batch_size * batch_mul_avg))
+                    if initial_branches:
+                        for tag, model in [('net', net), ('ema', ema)]:
+                            summary[tag+'_unchanged_branch_tensors'] = [
+                                k for k, value in initial_branches.items()
+                                if torch.equal(value, model.get_parameter(k).detach().cpu())]
                     json.dump(dict(summary=summary, iterations=profile_rows), f, indent=2)
                     print(summary, flush=True)
                 return

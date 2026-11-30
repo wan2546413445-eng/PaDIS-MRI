@@ -22,7 +22,7 @@ def run(snapshot, args):
     gradient = []
 
     def first_interval(net, num_sigmas, sigma_min, sigma_max, rho, device):
-        return original_schedule(net, 40, .003, 1., 7., device)[:2]
+        return original_schedule(net, args.steps, .003, 1., 7., device)[:2]
 
     def capture(*a, **kw):
         result = original_grad(*a, **kw)
@@ -38,7 +38,7 @@ def run(snapshot, args):
             start = perf_counter()
             with patch.object(torch.autograd, 'grad', capture if i == 3 else original_grad):
                 out = evaluator.dps2_wrapper(inverse_op=operator, measurement=measurement, clean=clean,
-                                            zeta=3., pad=64, psize=64, num_steps=40, inner_loops=1)[0]
+                                            zeta=3., pad=64, psize=64, num_steps=args.steps, inner_loops=1)[0]
             torch.cuda.synchronize()
             if i in (1, 2):
                 print(snapshot, 'first_update_s', perf_counter()-start,
@@ -52,6 +52,7 @@ if __name__ == '__main__':
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument('snapshot')
     p.add_argument('--compare', help='Optional second snapshot for numerical comparison')
+    p.add_argument('--steps', type=int, default=40)
     p.add_argument('--mask', type=int, default=4)
     p.add_argument('--val-dir', default=os.getenv('VAL_DIR', '/mnt/SSD2/wsy/brain_multicoil/fastmri_3T_eval/val_t1-flair_subsamp/32dB'))
     args = p.parse_args()
