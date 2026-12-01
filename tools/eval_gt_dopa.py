@@ -50,10 +50,18 @@ def read_fg(ev,i):
     return dict(zip(METRICS,values))
 
 def run_log(cmd,path,env):
-    with path.open('w') as f:
-        p=subprocess.Popen(cmd,cwd=REPO,env=env,stdout=subprocess.PIPE,stderr=subprocess.STDOUT,text=True,bufsize=1)
-        for line in p.stdout:
-            print(line,end='',flush=True); f.write(line);f.flush()
+    # Preserve carriage returns used by tqdm; do not decode or iterate by line.
+    with path.open('wb') as f:
+        p=subprocess.Popen(cmd,cwd=REPO,env=env,stdout=subprocess.PIPE,stderr=subprocess.STDOUT)
+        with p.stdout:
+            while True:
+                chunk=os.read(p.stdout.fileno(),8192)
+                if not chunk:
+                    break
+                sys.stdout.buffer.write(chunk)
+                sys.stdout.buffer.flush()
+                f.write(chunk)
+                f.flush()
         if p.wait(): raise subprocess.CalledProcessError(p.returncode,cmd)
 
 def main():
