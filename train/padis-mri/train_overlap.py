@@ -168,6 +168,9 @@ def parse_float_list(s):
 @click.option('-n', '--dry-run', help='Print training options and exit', is_flag=True)
 @click.option('--wdr', is_flag=True)
 @click.option('--stage-depths', type=parse_int_list, default=None)
+@click.option('--lsc-branches', type=click.Choice(['0', '3']), default='0', show_default=True)
+@click.option('--balanced-lsc', is_flag=True, help='Balance SDC coefficients in LSC3')
+@click.option('--lsc-scale-shift', is_flag=True, help='Use scale-shift in ordinary BSS-LSC blocks')
 def main(**kwargs):
     """Train diffusion-based generative model using the techniques described in the
     paper "Elucidating the Design Space of Diffusion-Based Generative Models".
@@ -179,6 +182,14 @@ def main(**kwargs):
         --data=datasets/cifar10-32x32.zip --cond=1 --arch=ddpmpp
     """
     opts = dnnlib.EasyDict(kwargs)
+    # BSS-LSC is opt-in; the original OPA configuration is unchanged.
+    if opts.balanced_lsc or opts.lsc_scale_shift or opts.lsc_branches != '0':
+        if not (opts.balanced_lsc and opts.lsc_scale_shift and opts.lsc_branches == '3'):
+            raise click.UsageError('BSS-LSC requires --balanced-lsc --lsc-scale-shift --lsc-branches=3')
+        if (opts.backbone != 'songunet' or opts.arch != 'ddpmpp' or opts.precond != 'pedm'
+                or opts.global_cross_attention or opts.joint_ct_context or opts.wdr
+                or opts.stage_depths is not None or opts.implicit_mlp or opts.get('pfw_cache')):
+            raise click.UsageError('BSS-LSC requires the standalone ddpmpp/songunet/pedm backbone')
     if opts.overlap_consistency_weight == 'gt_aware' and (
         (opts.precond, opts.overlap_mode, opts.overlap_geometry, opts.overlap_alignment, opts.overlap_spatial_weight)
         != ('pedm', 'independent', 'identical', 'symmetric', 'uniform')
@@ -433,6 +444,8 @@ def main(**kwargs):
             raise click.UsageError('WDR and stage depths require SongUNet')
         c.network_kwargs.num_blocks = opts.stage_depths or [3, 4, 4]
         c.network_kwargs.wdr = opts.wdr
+    if opts.balanced_lsc:
+        c.network_kwargs.update(lsc_branches=3, balanced_lsc=True, lsc_scale_shift=True)
     c.network_kwargs.update(dropout=opts.dropout, use_fp16=opts.fp16)
 
     # Training options.
@@ -506,6 +519,8 @@ def main(**kwargs):
                 f'-geom-{opts.overlap_geometry}'
                 f'-spatial-{opts.overlap_spatial_weight}'
             )
+    if opts.balanced_lsc:
+        desc += '-bss-lsc'
     if opts.desc is not None:
         desc += f'-{opts.desc}'
 
@@ -534,6 +549,8 @@ def main(**kwargs):
     dist.print0(f'Class-conditional:       {c.dataset_kwargs.use_labels}')
     dist.print0(f'Network architecture:    {opts.arch}')
     dist.print0(f'Denoising backbone:      {opts.backbone}')
+    if opts.balanced_lsc:
+        dist.print0('BSS-LSC:                  3 branches, balanced SDC, scale-shift')
     if opts.backbone == 'glf_songunet':
         dist.print0(f'Global fusion:           {opts.use_global_fusion}')
         dist.print0(f'Wavelet fusion:          {opts.use_wavelet_fusion}')
