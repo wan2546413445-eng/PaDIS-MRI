@@ -22,7 +22,7 @@ read -r -a masks <<< "${MASKS:-4}"
 IFS=, read -r -a indices <<< "$samples"
 export CUDA_VISIBLE_DEVICES="$GPU" MPLBACKEND=Agg
 export PYTHONPATH="$PWD:$PWD/train/padis-mri:$PWD/eval${PYTHONPATH:+:$PYTHONPATH}"
-export PADIS_PATCH_BATCH=${PADIS_PATCH_BATCH:-49} PADIS_PATCH_CHECKPOINT=0
+export PADIS_PATCH_BATCH=${PADIS_PATCH_BATCH:-49} PADIS_PATCH_CHECKPOINT=${PADIS_PATCH_CHECKPOINT:-0}
 unset NOISE_DIR NOISE_COVARIANCE NOISE_COMPLEX_VAR
 [[ -r "$model" ]] || { printf '找不到权重：%s\n' "$model" >&2; exit 1; }
 printf 'GPU %s | %s | pure DPS %s×%s | %s updates | sigma 1 -> 0.003\nCheckpoint: %s\nOutput: %s\n' "$GPU" "$model_label" "$steps" "$inner" "$((steps*inner))" "$model" "$root"

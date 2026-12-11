@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 cd "$(dirname "$0")/.."
-export CUDA_VISIBLE_DEVICES=${GPU:-0} PYTHONPATH="$PWD/train/padis-mri:$PWD:${PYTHONPATH:-}"
+export CUDA_VISIBLE_DEVICES=${GPU:-5} PYTHONPATH="$PWD/train/padis-mri:$PWD:${PYTHONPATH:-}"
 unset PADIS_GT_SMOKE PADIS_LSC_PROFILE NCLA_PROFILE_BASELINE
 mode=${1:-smoke}
 case "$mode" in

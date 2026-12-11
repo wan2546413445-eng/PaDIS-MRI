@@ -22,13 +22,14 @@ def main():
     @functools.wraps(original)
     def checked_dps(*args,**kwargs):
         bound=sig.bind(*args,**kwargs); bound.apply_defaults()
-        bound.arguments.update(sigma_min=.01,sigma_max=1.,rho=7.)
+        bound.arguments.update(sigma_min=.003,sigma_max=1.,rho=7.)
         for key,expected in [('num_steps',47),('inner_loops',5),('psize',64),('pad',64),('zeta',3.)]:
             if bound.arguments[key]!=expected: raise RuntimeError(f'Unexpected DPS {key}={bound.arguments[key]}')
         model=bound.arguments['net']; calls=[]; grad_checks=[]; hooks=[]; timing=[]; diag_seen=set(); latest={}
-        target_sigmas=(1.,.5,.1,.03,.01)
+        target_sigmas=(1.,.5,.1,.03,.01,.003)
         # Determine the closest actual nominal schedule level for each diagnostic target.
-        t=(1.**(1/7)+torch.arange(47,dtype=torch.float64)/46*(.01**(1/7)-1.**(1/7)))**7
+        t = (1. ** (1 / 7) + torch.arange(47, dtype=torch.float64)
+             / 46 * (.003 ** (1 / 7) - 1. ** (1 / 7))) ** 7
         nearest={float(t[(t-v).abs().argmin()]):v for v in target_sigmas}
         def before(m,inputs,kw):
             x=inputs[0] if inputs else kw['x']; sigma=inputs[1] if len(inputs)>1 else kw['sigma']; calls.append(int(x.shape[0]))
@@ -60,11 +61,11 @@ def main():
                 diag_seen.add(latest['level']); latest.clear()
             hooks.append(module.register_forward_hook(capture))
         torch.cuda.synchronize(); torch.cuda.reset_peak_memory_stats(); start=time.perf_counter()
-        print('Verified DPS: 47 levels, sigma 1 -> 0.01; rho=7; 5 inner loops; PADIS_PATCH_BATCH requested',expected_batch,flush=True)
+        print(f"Verified DPS: {bound.arguments['num_steps']} levels, sigma {bound.arguments['sigma_max']} -> {bound.arguments['sigma_min']}; rho={bound.arguments['rho']}; {bound.arguments['inner_loops']} inner loops; PADIS_PATCH_BATCH requested {expected_batch}",flush=True)
         try:
             result=original(*bound.args,**bound.kwargs)
             torch.cuda.synchronize(); seconds=time.perf_counter()-start
-            row=dict(seconds=seconds,mean_seconds_per_nominal_update=seconds/235,peak_allocated_GiB=torch.cuda.max_memory_allocated()/2**30,peak_reserved_GiB=torch.cuda.max_memory_reserved()/2**30,denoiser_calls=len(calls),max_observed_patch_batch=max(calls,default=0),first_patch_input_gradient_finite=grad_checks[0] if grad_checks else None,first_denoiser_forward_ms=timing[0][0].elapsed_time(timing[0][1]) if timing else None,diagnostic=a.diagnostic_patch is not None)
+            row=dict(sigma_min=bound.arguments['sigma_min'],sigma_max=bound.arguments['sigma_max'],rho=bound.arguments['rho'],seconds=seconds,mean_seconds_per_nominal_update=seconds/235,peak_allocated_GiB=torch.cuda.max_memory_allocated()/2**30,peak_reserved_GiB=torch.cuda.max_memory_reserved()/2**30,denoiser_calls=len(calls),max_observed_patch_batch=max(calls,default=0),first_patch_input_gradient_finite=grad_checks[0] if grad_checks else None,first_denoiser_forward_ms=timing[0][0].elapsed_time(timing[0][1]) if timing else None,diagnostic=a.diagnostic_patch is not None)
             records.append(row); (a.out/'dps_profile.json').write_text(json.dumps(records,indent=2)); print(row,flush=True)
             if not calls or max(calls)!=expected_batch: raise RuntimeError(f'Actual patch batch {max(calls,default=0)} != requested {expected_batch}; verify local patch splitter supports PADIS_PATCH_BATCH')
             if grad_checks!=[True]: raise RuntimeError(f'No finite patch-input gradient observed: {grad_checks}')

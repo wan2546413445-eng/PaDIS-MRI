@@ -51,7 +51,7 @@ def _psnr_np(gt, x, data_range):
         return float('inf')
 
     return 20 * np.log10(data_range / np.sqrt(mse))
-_ESPIRIT_ECALIB = "ecalib -r16 -A -m1"
+_ESPIRIT_ECALIB = "ecalib -r16 -m1"
 _ESPIRIT_RSS = "rss 8"
 _ERROR_VMAX = 0.1
 
