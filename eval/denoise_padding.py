@@ -109,6 +109,11 @@ def denoisedFromPatches(net, x, t_hat, latents_pos, class_labels, indices, pad=9
     global_kv = prepare_kv(x_hat, t_hat) if prepare_kv is not None else None
 
     def run_patch_batch(xi, pi, coords, ci):
+        if getattr(net, 'uses_nre', False) and psize == 64:
+            from training.networks_opa_nre import tiles
+            if len(x_hat) != 1:
+                raise ValueError('Expected a single padded MRI field')
+            return net(xi, t_hat, pi, ci, nre_halo=tiles(x_hat, coords))
         if global_kv is not None:
             return net(xi, t_hat, x_pos=pi, class_labels=ci, global_kv=global_kv)
         if prepared_global is None:

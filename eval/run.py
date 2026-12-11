@@ -7,6 +7,7 @@ import torch
 from pathlib import Path
 
 sys.path.append(os.path.join(os.path.dirname(__file__), '..'))
+sys.path.append(os.path.join(os.path.dirname(__file__), '..', 'train', 'padis-mri'))
 import dnnlib
 
 from evaluator import DPSHyperEvaluator as StandardDPSHyperEvaluator

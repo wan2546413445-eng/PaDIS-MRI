@@ -56,6 +56,9 @@ def parse_float_list(s):
 # ----------------------------------------------------------------------------
 
 @click.command()
+@click.option('--nre-mode', type=click.Choice(['all', 'active']))
+@click.option('--nre-checkpoint', type=click.Path(exists=True, dir_okay=False))
+@click.option('--nre-sigma-max', type=float, default=0.3)
 # Patch options
 @click.option('--real_p', help='Full size image ratio', metavar='INT', type=click.FloatRange(min=0, max=1), default=0.5,
               show_default=True)
@@ -136,7 +139,7 @@ def parse_float_list(s):
 @click.option(
     '--overlap-mode',
     help='Overlap experiment mode',
-    type=click.Choice(['same', 'diff', 'independent', 'same_center']),
+    type=click.Choice(['same', 'diff', 'independent', 'same_center', 'single']),
     required=True,
 )
 @click.option(
@@ -182,6 +185,11 @@ def main(**kwargs):
         --data=datasets/cifar10-32x32.zip --cond=1 --arch=ddpmpp
     """
     opts = dnnlib.EasyDict(kwargs)
+    if opts.overlap_mode == 'single' and (
+            opts.precond != 'pedm' or opts.lambda_overlap != 0
+            or opts.overlap_consistency_weight != 'uniform'
+            or opts.global_cross_attention or opts.joint_ct_context or opts.get('pfw_cache')):
+        raise click.UsageError('Single Patch EDM requires --precond=pedm --lambda-overlap=0 without paired/global losses')
     # BSS-LSC is opt-in; the original OPA configuration is unchanged.
     if opts.balanced_lsc or opts.lsc_scale_shift or opts.lsc_branches != '0':
         if not (opts.balanced_lsc and opts.lsc_scale_shift and opts.lsc_branches == '3'):
@@ -371,7 +379,10 @@ def main(**kwargs):
             c.network_kwargs.class_name = 'training.joint_context.GlobalContextEDMPrecond'
         c.network_kwargs.sigma_data = 0.5
 
-        if opts.overlap_mode == 'same':
+        if opts.overlap_mode == 'single':
+            c.loss_kwargs.update(class_name='training.patch_loss.Patch_EDMLoss',
+                                 P_mean=-1.2, P_std=1.2, sigma_data=0.5)
+        elif opts.overlap_mode == 'same':
             c.loss_kwargs.class_name = 'training.patch_overlap_loss.SameNoiseOverlapPatch_EDMLoss'
             c.loss_kwargs.update(
                 P_mean=-1.2, P_std=1.2, sigma_data=0.5,
@@ -448,6 +459,32 @@ def main(**kwargs):
         c.network_kwargs.update(lsc_branches=3, balanced_lsc=True, lsc_scale_shift=True)
     c.network_kwargs.update(dropout=opts.dropout, use_fp16=opts.fp16)
 
+    if opts.nre_mode:
+        single_nre = opts.overlap_mode == 'single'
+        expected_loss = ('training.patch_loss.Patch_EDMLoss' if single_nre else
+                         'training.patch_overlap_independent_loss.IndependentNoiseOverlapPatch_EDMLoss')
+        paired_ok = (opts.overlap_mode == 'independent' and opts.overlap_alignment == 'symmetric'
+                     and opts.overlap_geometry == 'identical' and opts.overlap_spatial_weight == 'uniform'
+                     and opts.overlap_consistency_weight == 'uniform' and opts.lambda_overlap == 1.25)
+        if (not opts.nre_checkpoint or opts.resume or opts.transfer or opts.balanced_lsc
+                or opts.wdr or opts.stage_depths or opts.backbone != 'songunet'
+                or opts.augment or opts.implicit_mlp or opts.train_on_latents or opts.cond
+                or opts.four_channels != 1 or opts.hash_channels != 1
+                or c.network_kwargs.class_name != 'training.networks.Patch_EDMPrecond'
+                or c.loss_kwargs.class_name != expected_loss
+                or not (single_nre or paired_ok)
+                or opts.cbase != 128 or opts.arch != 'ddpmpp'
+                or c.network_kwargs.channel_mult != [2, 2, 2]
+                or not 0 < opts.nre_sigma_max < float('inf')):
+            raise click.UsageError('Use bash/run_opa_nre.sh with a Tail20 checkpoint (single E0 or paired OPA)')
+        if single_nre:
+            c.loss_kwargs.class_name = 'training.patch_loss_nre.SinglePatchNRE_EDMLoss'
+        c.network_kwargs.update(class_name='training.networks_opa_nre.OPANRE',
+                                nre_mode=opts.nre_mode, nre_sigma_max=opts.nre_sigma_max,
+                                nre_checkpoint=opts.nre_checkpoint)
+    elif opts.nre_checkpoint:
+        raise click.UsageError('--nre-checkpoint requires --nre-mode')
+
     # Training options.
     c.total_kimg = max(int(opts.duration * 1000), 1)
     c.ema_halflife_kimg = int(opts.ema * 1000)
@@ -496,7 +533,9 @@ def main(**kwargs):
 
     if opts.global_cross_attention:
         desc += '-global-cross-attn'
-    if opts.overlap_mode == 'same':
+    if opts.overlap_mode == 'single':
+        desc += '-e0-single'
+    elif opts.overlap_mode == 'same':
         desc += f'-overlap-same-lam{lambda_tag}'
 
     elif opts.overlap_mode == 'diff':
@@ -519,6 +558,10 @@ def main(**kwargs):
                 f'-geom-{opts.overlap_geometry}'
                 f'-spatial-{opts.overlap_spatial_weight}'
             )
+    if opts.nre_mode:
+        desc += '-nre-' + opts.nre_mode
+        if opts.nre_mode == 'active':
+            desc += '-smax' + str(opts.nre_sigma_max).replace('.', 'p')
     if opts.balanced_lsc:
         desc += '-bss-lsc'
     if opts.desc is not None:
@@ -555,6 +598,12 @@ def main(**kwargs):
         dist.print0(f'Global fusion:           {opts.use_global_fusion}')
         dist.print0(f'Wavelet fusion:          {opts.use_wavelet_fusion}')
     dist.print0(f'Preconditioning & loss:  {opts.precond}')
+    method = 'E0' if opts.overlap_mode == 'single' else 'OPA'
+    if opts.nre_mode:
+        method += '-NRE-' + opts.nre_mode.title()
+    if opts.overlap_mode == 'single' or opts.nre_mode:
+        dist.print0(f'Method:                  {method}')
+        dist.print0(f'P64 views per source:    {1 if opts.overlap_mode == "single" else 2}')
     dist.print0(f'Overlap mode:            {opts.overlap_mode}')
     dist.print0(f'Overlap loss weight:     {opts.lambda_overlap}')
     if opts.overlap_mode in ('independent', 'same_center'):

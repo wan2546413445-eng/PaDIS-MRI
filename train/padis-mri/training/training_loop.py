@@ -167,12 +167,15 @@ def training_loop(
             labels = torch.zeros([batch_gpu, net.label_dim], device=device)
             print(f"Shape of images: {images[:,:,pad_width:imsize+pad_width, pad_width:imsize+pad_width].shape}")  # Should be [batch_size, 2, 384, 384]
 
-            misc.print_module_summary(net, [images[:,:,pad_width:imsize+pad_width, pad_width:imsize+pad_width], sigma, x_pos[:,:,pad_width:imsize+pad_width, pad_width:imsize+pad_width], labels], max_nesting=2)
+            if getattr(net, 'uses_nre', False):
+                print('NRE training loss:', loss_kwargs)
+            else:
+                misc.print_module_summary(net, [images[:,:,pad_width:imsize+pad_width, pad_width:imsize+pad_width], sigma, x_pos[:,:,pad_width:imsize+pad_width, pad_width:imsize+pad_width], labels], max_nesting=2)
 
     # Setup optimizer.
     dist.print0('Setting up optimizer...')
     loss_fn = dnnlib.util.construct_class_by_name(**loss_kwargs) # training.loss.(VP|VE|EDM)Loss
-    optimizer = dnnlib.util.construct_class_by_name(params=net.parameters(), **optimizer_kwargs) # subclass of torch.optim.Optimizer
+    optimizer = dnnlib.util.construct_class_by_name(params=net.model.parameters() if getattr(net, 'uses_nre', False) else net.parameters(), **optimizer_kwargs) # subclass of torch.optim.Optimizer
     augment_pipe = dnnlib.util.construct_class_by_name(**augment_kwargs) if augment_kwargs is not None else None # training.augment.AugmentPipe
     ddp = torch.nn.parallel.DistributedDataParallel(net, device_ids=[device], broadcast_buffers=False)
     ema = copy.deepcopy(net).eval().requires_grad_(False)
@@ -337,7 +340,7 @@ def training_loop(
                 else:
                     loss = loss_fn(net=ddp, images=images, labels=labels, augment_pipe=augment_pipe)
 
-                if smoke:
+                if smoke or getattr(net, 'uses_nre', False):
                     smoke_sizes.add(patch_size)
                     if not torch.isfinite(loss).all():
                         raise FloatingPointError(f'Nonfinite loss at patch {patch_size}')
@@ -352,7 +355,7 @@ def training_loop(
         # Update weights.
         for g in optimizer.param_groups:
             g['lr'] = optimizer_kwargs['lr'] * min(cur_nimg / max(lr_rampup_kimg * 1000, 1e-8), 1)
-        if (smoke or bss_profile) and not torch.stack([p.grad.isfinite().all() for p in net.parameters() if p.grad is not None]).all():
+        if (smoke or bss_profile or getattr(net, "uses_nre", False)) and not torch.stack([p.grad.isfinite().all() for p in net.parameters() if p.grad is not None]).all():
             raise FloatingPointError('Nonfinite accumulated gradient before optimizer step')
         for param in net.parameters():
             if param.grad is not None:

@@ -251,6 +251,9 @@ class IndependentNoiseOverlapPatch_EDMLoss(Patch_EDMLoss):
         )
         # 将两个分支拼成一次网络前向，随后再按 pair_batch 拆开。
         net_kwargs = {}
+        if getattr(getattr(net, 'module', net), 'uses_nre', False):
+            from training.networks_opa_nre import paired_tiles
+            net_kwargs['nre_halo'] = paired_tiles(clean_full, top1, left1, noisy_pair, sigma_pair)
         if self.global_conditioning:
             net_kwargs.update(
                 full_noisy=torch.cat([noisy_full1, noisy_full2], dim=0),
