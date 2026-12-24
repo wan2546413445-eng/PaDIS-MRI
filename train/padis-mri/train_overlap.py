@@ -172,6 +172,7 @@ def parse_float_list(s):
 @click.option('--wdr', is_flag=True)
 @click.option('--stage-depths', type=parse_int_list, default=None)
 @click.option('--lsc-branches', type=click.Choice(['0', '3']), default='0', show_default=True)
+@click.option('--ms-ncdc', is_flag=True, default=False, help='Dynamic dual-scale SDC in four level-0 encoder blocks')
 @click.option('--balanced-lsc', is_flag=True, help='Balance SDC coefficients in LSC3')
 @click.option('--lsc-scale-shift', is_flag=True, help='Use scale-shift in ordinary BSS-LSC blocks')
 def main(**kwargs):
@@ -190,6 +191,8 @@ def main(**kwargs):
             or opts.overlap_consistency_weight != 'uniform'
             or opts.global_cross_attention or opts.joint_ct_context or opts.get('pfw_cache')):
         raise click.UsageError('Single Patch EDM requires --precond=pedm --lambda-overlap=0 without paired/global losses')
+    if opts.ms_ncdc and not opts.balanced_lsc:
+        raise click.UsageError('--ms-ncdc requires --balanced-lsc')
     # BSS-LSC is opt-in; the original OPA configuration is unchanged.
     if opts.balanced_lsc or opts.lsc_scale_shift or opts.lsc_branches != '0':
         if not (opts.balanced_lsc and opts.lsc_scale_shift and opts.lsc_branches == '3'):
@@ -457,6 +460,8 @@ def main(**kwargs):
         c.network_kwargs.wdr = opts.wdr
     if opts.balanced_lsc:
         c.network_kwargs.update(lsc_branches=3, balanced_lsc=True, lsc_scale_shift=True)
+        if opts.ms_ncdc:
+            c.network_kwargs.ms_ncdc = True
     c.network_kwargs.update(dropout=opts.dropout, use_fp16=opts.fp16)
 
     if opts.nre_mode:
@@ -563,7 +568,7 @@ def main(**kwargs):
         if opts.nre_mode == 'active':
             desc += '-smax' + str(opts.nre_sigma_max).replace('.', 'p')
     if opts.balanced_lsc:
-        desc += '-bss-lsc'
+        desc += '-bss-lsc' + ('-ms-ncdc' if opts.ms_ncdc else '')
     if opts.desc is not None:
         desc += f'-{opts.desc}'
 

@@ -157,7 +157,25 @@ class LocalStructureConv(Conv2d):
             weight = weight + self.difference_kernel(name)
         return weight
 
-    def forward(self, x):
+    def enable_ms_ncdc(self, emb_channels):
+        self.ms_feature = Conv2d(self.in_channels, 16, kernel=1, init_mode='xavier_uniform')
+        self.ms_noise = Linear(emb_channels, 16, init_mode='xavier_uniform')
+        self.ms_out = Conv2d(16, 1, kernel=1, init_weight=0, init_bias=0)
+
+    def forward(self, x, emb=None):
+        if hasattr(self, 'ms_out'):
+            # Retain the original addition order so zero gates reproduce BSS exactly.
+            k = self.difference_kernel('sdc')
+            base = self.weight + self.difference_kernel('fdc') + k
+            conv = torch.nn.functional.conv2d
+            y = conv(x, base.to(x.dtype), padding=1)
+            if self.bias is not None:
+                y = y + self.bias.to(x.dtype).view(1, -1, 1, 1)
+            k = k.to(x.dtype)
+            delta = conv(x, k, padding=2, dilation=2) - conv(x, k, padding=1)
+            h = self.ms_feature(x) + self.ms_noise(emb).to(x.dtype)[:, :, None, None]
+            g = 0.5 * torch.tanh(self.ms_out(silu(h)))
+            return y + g * delta
         y = torch.nn.functional.conv2d(x, self.effective_weight().to(x.dtype), padding=1)
         if self.bias is not None:
             y = y.add_(self.bias.to(x.dtype).reshape(1, -1, 1, 1))
@@ -426,7 +444,7 @@ class UNetBlock(torch.nn.Module):
         if getattr(self, 'wavelet_main', False):
             ll, detail = haar_split(x)
             x = torch.cat((ll * 0.5, detail), dim=1)
-        x = self.conv0(x, emb) if isinstance(self.conv0, NoiseAdaptiveLocalStructureConv) else self.conv0(x)
+        x = self.conv0(x, emb) if isinstance(self.conv0, NoiseAdaptiveLocalStructureConv) or hasattr(self.conv0, 'ms_out') else self.conv0(x)
 
         params = self.affine(emb).unsqueeze(2).unsqueeze(3).to(x.dtype)
         if self.adaptive_scale:
@@ -530,7 +548,10 @@ class SongUNet(torch.nn.Module):
         na_lsc = False,
         balanced_lsc = False,
         lsc_scale_shift = False,
+        ms_ncdc = False,
     ):
+        if ms_ncdc and not balanced_lsc:
+            raise ValueError("MS-NCDC requires balanced BSS-LSC")
         if balanced_lsc and (lsc_branches != 3 or not lsc_scale_shift):
             raise ValueError("Balanced-LSC requires three branches and scale-shift")
         if lsc_scale_shift and (na_lsc or decoder_cga or lsc_gr or gr_fused or wdr or wdr_variant or use_global_cross_attention):
@@ -665,6 +686,21 @@ class SongUNet(torch.nn.Module):
                     block = self.dec[name]
                     block.cga = ContentGuidedAttention(block.out_channels)
                     print(f"CGA dec.{name}.cga ({block.out_channels} channels)")
+
+        if ms_ncdc:
+            # Level 0 is the first set of ordinary encoder blocks, regardless of input size.
+            selected = []
+            for name, block in self.enc.items():
+                if name.endswith('_down'):
+                    break
+                layer = getattr(block, 'conv0', None)
+                if '_block' in name and isinstance(layer, LocalStructureConv) and layer.balanced_lsc:
+                    selected.append(('model.enc.' + name + '.conv0', layer))
+            print('MS-NCDC:', len(selected), [path for path, _ in selected])
+            if len(selected) != 4:
+                raise ValueError('Expected 4 level-0 Balanced LSC blocks, got %d' % len(selected))
+            for _, layer in selected:
+                layer.enable_ms_ncdc(emb_channels)
 
         if lsc_branches:
             layers = [(name, m) for name, m in self.named_modules() if isinstance(m, LocalStructureConv)]

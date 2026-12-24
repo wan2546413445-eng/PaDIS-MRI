@@ -11,6 +11,8 @@ from training.networks import Patch_EDMPrecond
 
 @torch.no_grad()
 def fuse(ema):
+    if any(hasattr(layer, 'ms_out') for layer in ema.modules()):
+        raise ValueError('Dynamic MS-NCDC cannot be statically fused. Use the original EMA snapshot.')
     kwargs = dict(ema.init_kwargs)
     branches = kwargs.pop("lsc_branches", 0)
     if branches not in (3, 4, 5, 6):
