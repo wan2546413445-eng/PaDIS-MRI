@@ -79,6 +79,7 @@ def training_loop(
     patch_list=None,
     patch_probs=None,
     foreground_cache=None,
+    ca_ndgr=False,
 ):
     start_time = time.time()
     np.random.seed((seed * dist.get_world_size() + dist.get_rank()) % (1 << 31))
@@ -205,6 +206,17 @@ def training_loop(
         optimizer.load_state_dict(data['optimizer_state'])
         del data # conserve memory
 
+    router = None
+    if ca_ndgr:
+        from training.ca_ndgr import Router
+        if (dist.get_world_size() != 1 or device.type != 'cuda' or num_accumulation_rounds != 4
+                or type(optimizer) is not torch.optim.Adam
+                or any(g.get('weight_decay') or g.get('amsgrad') or g.get('maximize')
+                       or tuple(g['betas']) != (.9, .999) or g['eps'] != 1e-8 for g in optimizer.param_groups)
+                or any(p.dtype != torch.float32 for p in net.parameters())):
+            raise ValueError('CA-NDGR needs single GPU FP32 and standard Adam without decay')
+        router = Router(net)
+
     # Train.
     dist.print0(f'Training for {total_kimg} kimg...')
     dist.print0()
@@ -294,6 +306,8 @@ def training_loop(
             iteration_start = time.perf_counter()
 
         # Accumulate gradients.
+        if router is not None:
+            router.reset()
         optimizer.zero_grad(set_to_none=True)
         for round_idx in range(num_accumulation_rounds):
             with misc.ddp_sync(ddp, (round_idx == num_accumulation_rounds - 1)):
@@ -334,7 +348,11 @@ def training_loop(
                 labels = labels.to(device)
                 
                 #added for full-image support
-                if isinstance(loss_fn, Patch_EDMLoss):
+                if router is not None:
+                    with router.capture():
+                        loss = loss_fn(net=ddp, images=images, patch_size=patch_size, resolution=img_resolution,
+                                       labels=labels, augment_pipe=augment_pipe, **pfw_args)
+                elif isinstance(loss_fn, Patch_EDMLoss):
                     loss = loss_fn(net=ddp, images=images, patch_size=patch_size, resolution=img_resolution,
                                labels=labels, augment_pipe=augment_pipe, **pfw_args)
                 else:
@@ -355,13 +373,19 @@ def training_loop(
         # Update weights.
         for g in optimizer.param_groups:
             g['lr'] = optimizer_kwargs['lr'] * min(cur_nimg / max(lr_rampup_kimg * 1000, 1e-8), 1)
-        if (smoke or bss_profile or getattr(net, "uses_nre", False)) and not torch.stack([p.grad.isfinite().all() for p in net.parameters() if p.grad is not None]).all():
+        if (ca_ndgr or smoke or bss_profile or getattr(net, "uses_nre", False)) and not torch.stack([p.grad.isfinite().all() for p in net.parameters() if p.grad is not None]).all():
             raise FloatingPointError('Nonfinite accumulated gradient before optimizer step')
         for param in net.parameters():
             if param.grad is not None:
                 torch.nan_to_num(param.grad, nan=0, posinf=1e5, neginf=-1e5, out=param.grad)
         before = {k: p.detach().clone() for k, p in tracked.items()}
-        optimizer.step()
+        if router is None:
+            optimizer.step()
+        else:
+            ca_stats = router.step(optimizer)
+            for branch, values in ca_stats.items():
+                for metric, value in zip(('corrected', 'retention', 'near_zero'), values):
+                    training_stats.report('CA_NDGR/' + branch + '/' + metric, value.float())
         if profile_lsc:
             record_phase('adam')
 

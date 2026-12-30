@@ -155,6 +155,9 @@ class LocalStructureConv(Conv2d):
         weight = self.weight
         for name in self.coefficients:
             weight = weight + self.difference_kernel(name)
+        if getattr(self, 'sdd_project', False):
+            u, skip = weight[:, :256], weight[:, 256:]
+            weight = torch.cat((u, skip - skip.mean((-2, -1), keepdim=True)), dim=1)
         return weight
 
     def enable_ms_ncdc(self, emb_channels):
@@ -395,6 +398,55 @@ class ContentGuidedAttention(torch.nn.Module):
         return features * self.pa(paired).sigmoid()
 
 
+def pair_expand(t, dim=0):
+    free, pair = t.split((128, 64), dim=dim)
+    return torch.cat((free, pair.repeat_interleave(2, dim=dim)), dim=dim)
+
+
+def pair_basis():
+    # Columns ordered as in LocalStructureConv.difference_kernel.
+    eye = torch.eye(4)
+    t = eye - torch.ones_like(eye) / 6
+    f = torch.cat((eye, torch.zeros(1, 4), -eye.flip(0)))
+    s = torch.cat((eye, -2 * torch.ones(1, 4), eye.flip(0))) @ t
+    return torch.cat((f, s), dim=1) / np.sqrt(2)
+
+
+@persistence.persistent_class
+class PairConv(torch.nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.free = LocalStructureConv(384, 128, 3, balanced_lsc=True, init_mode='xavier_uniform')
+        ref = weight_init([192, 384, 3, 3], 'xavier_uniform', 384*9, 256*9)
+        self.free.weight.detach().copy_(ref[:128])
+        self.context = torch.nn.Parameter(ref[128:, :256].clone())
+        self.center_bias = torch.nn.Parameter(torch.zeros(64))
+        self.register_buffer('basis', pair_basis())
+        self.coords = torch.nn.Parameter(ref[128:, 256:].flatten(2) @ self.basis)
+
+    def kernels(self):
+        wd = (self.coords @ self.basis.t()).reshape(64, 128, 3, 3)
+        rows = torch.stack([torch.cat((self.context, d), 1) for d in (wd, -wd)], 1)
+        w = torch.cat((self.free.effective_weight(), rows.flatten(0, 1)))
+        b = torch.cat((self.free.bias, self.center_bias.repeat_interleave(2)))
+        return w, b
+
+    def forward(self, x):
+        w, b = self.kernels()
+        y = torch.nn.functional.conv2d(x, w.to(x.dtype), padding=1)
+        return y.add_(b.to(x.dtype).view(1, -1, 1, 1))
+
+
+@persistence.persistent_class
+class PairNorm(GroupNorm):
+    def __init__(self, eps):
+        super().__init__(192, num_groups=32, eps=eps)
+
+    def forward(self, x):
+        return torch.nn.functional.group_norm(x, self.num_groups, pair_expand(self.weight).to(x.dtype),
+                                              pair_expand(self.bias).to(x.dtype), self.eps)
+
+
 @persistence.persistent_class
 class UNetBlock(torch.nn.Module):
     def __init__(self,
@@ -402,6 +454,7 @@ class UNetBlock(torch.nn.Module):
         num_heads=None, channels_per_head=64, dropout=0, skip_scale=1, eps=1e-5,
         resample_filter=[1,1], resample_proj=False, adaptive_scale=True,
         init=dict(), init_zero=dict(init_weight=0), init_attn=None, lsc_branches=0, lsc_gr=False, gr_fused=False, na_lsc=False, balanced_lsc=False,
+        sdd_direct=False, sdd_project=False, pair_train=False,
     ):
         super().__init__()
         self.in_channels = in_channels
@@ -412,10 +465,15 @@ class UNetBlock(torch.nn.Module):
         self.skip_scale = skip_scale
         self.adaptive_scale = adaptive_scale
 
-        self.norm0 = GroupNorm(num_channels=in_channels, eps=eps)
+        self.sdd_direct = sdd_direct
+        self.pair_train = pair_train
+        groups = 24 if sdd_direct and in_channels == 384 else 32
+        self.norm0 = GroupNorm(num_channels=in_channels, num_groups=groups, eps=eps)
         if lsc_gr:
             self.inner_residual = True
-        if lsc_gr and not gr_fused:
+        if pair_train:
+            self.conv0 = PairConv()
+        elif lsc_gr and not gr_fused:
             self.conv0 = GradientStructureConv(in_channels, out_channels, **init)
         elif na_lsc:
             self.conv0 = NoiseAdaptiveLocalStructureConv(in_channels, out_channels, emb_channels, **init)
@@ -424,12 +482,17 @@ class UNetBlock(torch.nn.Module):
             self.conv0 = LocalStructureConv(in_channels, out_channels, lsc_branches, balanced_lsc=balanced_lsc, **init)
         else:
             self.conv0 = Conv2d(in_channels=in_channels, out_channels=out_channels, kernel=3, up=up, down=down, resample_filter=resample_filter, **init)
-        self.affine = Linear(in_features=emb_channels, out_features=out_channels*(2 if adaptive_scale else 1), **init)
-        self.norm1 = GroupNorm(num_channels=out_channels, eps=eps)
-        self.conv1 = Conv2d(in_channels=out_channels, out_channels=out_channels, kernel=3, **init_zero)
+        read_width = 192 if pair_train else out_channels
+        self.affine = Linear(in_features=emb_channels, out_features=read_width*(2 if adaptive_scale else 1), **init)
+        self.norm1 = PairNorm(eps) if pair_train else GroupNorm(num_channels=out_channels, eps=eps)
+        self.conv1 = Conv2d(in_channels=read_width, out_channels=out_channels, kernel=3, **init_zero)
 
         self.skip = None
-        if out_channels != in_channels or up or down:
+        if sdd_direct:
+            assert in_channels in (384, 512) and out_channels == 256 and not (up or down)
+            if sdd_project and lsc_branches:
+                self.conv0.sdd_project = True
+        elif out_channels != in_channels or up or down:
             kernel = 1 if resample_proj or out_channels!= in_channels else 0
             self.skip = Conv2d(in_channels=in_channels, out_channels=out_channels, kernel=kernel, up=up, down=down, resample_filter=resample_filter, **init)
 
@@ -449,6 +512,8 @@ class UNetBlock(torch.nn.Module):
         params = self.affine(emb).unsqueeze(2).unsqueeze(3).to(x.dtype)
         if self.adaptive_scale:
             scale, shift = params.chunk(chunks=2, dim=1)
+            if getattr(self, "pair_train", False):
+                scale, shift = pair_expand(scale, 1), pair_expand(shift, 1)
             x = silu(torch.addcmul(shift, self.norm1(x), scale + 1))
         else:
             x = silu(self.norm1(x.add_(params)))
@@ -457,10 +522,15 @@ class UNetBlock(torch.nn.Module):
         if getattr(self, 'inner_residual', False):
             shortcut = self.skip(orig if shortcut_input is None else shortcut_input) if self.skip is not None else orig
             x = x + shortcut
+        if getattr(self, "pair_train", False):
+            x = torch.cat((x[:, :128], x[:, 128::2] - x[:, 129::2]), 1)
         x = self.conv1(torch.nn.functional.dropout(x, p=self.dropout, training=self.training))
         if hasattr(self, "cga"):
             x = self.cga(x)
-        if shortcut is None:
+        if getattr(self, 'sdd_direct', False):
+            assert shortcut_input is not None and shortcut_input.shape == x.shape
+            x = x.add_(shortcut_input)
+        elif shortcut is None:
             x = x.add_(self.skip(orig if shortcut_input is None else shortcut_input) if self.skip is not None else orig)
         else:
             x = x + shortcut
@@ -549,7 +619,14 @@ class SongUNet(torch.nn.Module):
         balanced_lsc = False,
         lsc_scale_shift = False,
         ms_ncdc = False,
+        sdd = False, sdd_pair = False, pair_version = 1, pair_deploy = False,
     ):
+        if sdd_pair:
+            if sdd or pair_version != 1 or dropout != .05 or lsc_branches != (0 if pair_deploy else 3):
+                raise ValueError("Invalid SDD-Pair v1 configuration")
+        elif pair_deploy:
+            raise ValueError("pair_deploy requires sdd_pair")
+
         if ms_ncdc and not balanced_lsc:
             raise ValueError("MS-NCDC requires balanced BSS-LSC")
         if balanced_lsc and (lsc_branches != 3 or not lsc_scale_shift):
@@ -640,7 +717,24 @@ class SongUNet(torch.nn.Module):
                 cout = model_channels * mult
                 attn = (res in attn_resolutions)
                 self.enc[f'{res}x{res}_block{idx}'] = UNetBlock(in_channels=cin, out_channels=cout, attention=attn, na_lsc=na_lsc, lsc_branches=lsc_branches, lsc_gr=lsc_gr, gr_fused=gr_fused, **ordinary_kwargs)
-        skips = [block.out_channels for name, block in self.enc.items() if 'aux' not in name]
+        sources = [name for name in self.enc if 'aux' not in name]
+        self.sdd_pair = sdd_pair
+        self.pair_version = pair_version if sdd_pair else None
+        self.pair_deploy = pair_deploy
+        old_sdd = sdd
+        sdd = sdd or sdd_pair
+        self.sdd = sdd
+        if sdd:
+            if (model_channels != 128 or list(channel_mult) != [2, 2, 2] or depths != [4, 4, 4]
+                    or encoder_type != 'standard' or decoder_type != 'standard' or implicit_mlp
+                    or ms_ncdc or not lsc_scale_shift or (lsc_branches and not balanced_lsc)):
+                raise ValueError("SDD requires C128 BSS-LSC or its static deployment")
+            top = sources[:5]  # stem, S1, S2, S3, S4
+            self.sdd_top = (top[4], top[2 if sdd_pair else 3], None, top[0], None)
+            self.sdd_sources = frozenset(sources[5:] + [n for n in self.sdd_top if n])
+            sources = [n for n in sources if n in self.sdd_sources]
+            self.sdd_routes = {}
+        skips = [(name, self.enc[name].out_channels) for name in sources]
 
         # Decoder.
         self.dec = torch.nn.ModuleDict()
@@ -667,10 +761,22 @@ class SongUNet(torch.nn.Module):
                     self.second_filter = torch.nn.Conv2d(3*cout, 3*cout, 3, padding=1, groups=3, bias=False)
                     self.second_prediction = torch.nn.Conv2d(cout, 3*cout, 3, padding=1)
             for idx in range(depths[level] + 1):
-                cin = cout + skips.pop()
+                direct = sdd and level == 0 and idx in (1, 3)
+                if sdd and level == 0 and self.sdd_top[idx] is None:
+                    source, width = None, 0
+                else:
+                    source, width = skips.pop()
+                if sdd:
+                    if level == 0:
+                        assert source == self.sdd_top[idx]
+                    self.sdd_routes[f'{res}x{res}_block{idx}'] = source
+                cin = cout + width
                 cout = model_channels * mult
                 attn = (idx == depths[level] and res in attn_resolutions)
-                self.dec[f'{res}x{res}_block{idx}'] = UNetBlock(in_channels=cin, out_channels=cout, attention=attn, na_lsc=na_lsc, lsc_branches=lsc_branches, lsc_gr=lsc_gr, gr_fused=gr_fused, **ordinary_kwargs)
+                self.dec[f'{res}x{res}_block{idx}'] = UNetBlock(
+                    sdd_direct=direct, sdd_project=old_sdd and direct,
+                    pair_train=sdd_pair and not pair_deploy and level == 0 and idx == 3,
+                    in_channels=cin, out_channels=cout, attention=attn, na_lsc=na_lsc, lsc_branches=lsc_branches, lsc_gr=lsc_gr, gr_fused=gr_fused, **ordinary_kwargs)
             if decoder_type == 'skip' or level == 0:
                 if decoder_type == 'skip' and level < len(channel_mult) - 1:
                     self.dec[f'{res}x{res}_aux_up'] = Conv2d(in_channels=out_channels, out_channels=out_channels, kernel=0, up=True, resample_filter=resample_filter)
@@ -686,6 +792,9 @@ class SongUNet(torch.nn.Module):
                     block = self.dec[name]
                     block.cga = ContentGuidedAttention(block.out_channels)
                     print(f"CGA dec.{name}.cga ({block.out_channels} channels)")
+
+        if sdd:
+            assert not skips
 
         if ms_ncdc:
             # Level 0 is the first set of ordinary encoder blocks, regardless of input size.
@@ -754,7 +863,10 @@ class SongUNet(torch.nn.Module):
                     x = block(x, emb, torch.cat((ll * 0.5, second_high), dim=1))
                 else:
                     x = block(x, emb) if isinstance(block, UNetBlock) else block(x)
-                skips.append(x)
+                if not getattr(self, 'sdd', False):
+                    skips.append(x)
+                elif name in self.sdd_sources:
+                    skips.append((name, x))
 
         # Decoder.
         aux = None
@@ -768,6 +880,18 @@ class SongUNet(torch.nn.Module):
                 tmp = block(silu(tmp))
                 aux = tmp if aux is None else tmp + aux
             else:
+                if getattr(self, 'sdd', False) and name in self.sdd_routes:
+                    expected = self.sdd_routes[name]
+                    if expected is None:
+                        x = block(x, emb)
+                    else:
+                        source, feature = skips.pop()
+                        assert source == expected, (name, source, expected)
+                        merged = torch.cat((x, feature), dim=1)
+                        del feature
+                        x = block(merged, emb, x if block.sdd_direct else None)
+                        del merged
+                    continue
                 if x.shape[1] != block.in_channels:
                     x = torch.cat([x, skips.pop()], dim=1)
                 if name == getattr(self, 'wdr_up', None):

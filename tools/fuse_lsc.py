@@ -26,6 +26,11 @@ def fuse(ema):
         if branches != 3 or sum(name.endswith(".cga") for name, _ in ema.named_modules()) != 2:
             raise ValueError("Expected LSC3 and both decoder CGAs in the EMA")
         kwargs["decoder_cga"] = True
+    if kwargs.get('sdd_pair'):
+        from tools.pair_fusion import fuse_pair
+        kwargs.update(pair_deploy=True, pair_version=1)
+        plain = Patch_EDMPrecond(*ema.init_args, **kwargs).eval().requires_grad_(False)
+        return fuse_pair(ema, plain)
     plain = Patch_EDMPrecond(*ema.init_args, **kwargs).eval().requires_grad_(False)
     state = dict(ema.state_dict())
     changed = 0
@@ -38,6 +43,10 @@ def fuse(ema):
     if changed != 27:
         raise ValueError(f"Expected 27 LSC layers, found {changed}")
     plain.load_state_dict(state, strict=True)
+    if kwargs.get('sdd'):
+        assert plain.model.sdd_routes == ema.model.sdd_routes
+        top = list(plain.model.sdd_routes)[-5:]
+        assert plain.model.dec[top[3]].norm0.num_groups == 24
     return plain
 
 
@@ -56,6 +65,12 @@ def main():
     with tempfile.NamedTemporaryFile(dir=args.output.parent) as tmp:
         pickle.dump(payload, tmp)
         tmp.flush()
+        if getattr(payload['ema'].model, 'sdd_pair', False):
+            tmp.seek(0)
+            restored = pickle.load(tmp)['ema']
+            if not restored.model.pair_deploy or restored.model.sdd_routes != payload['ema'].model.sdd_routes:
+                raise ValueError('Deployment layout failed round trip')
+            restored.load_state_dict(payload['ema'].state_dict(), strict=True)
         os.link(tmp.name, args.output)
     print(args.output)
 

@@ -1,0 +1,10 @@
+bash -n PASS bash/train_sdd.sh
+compile PASS eval/sdd/bench.py
+compile PASS eval/sdd/check.py
+compile PASS eval/sdd/compare.py
+bash -n PASS eval/sdd/pair.sh
+compile PASS eval/sdd/pdc_cpu.py
+compile PASS tools/fuse_lsc.py
+compile PASS train/padis-mri/train_overlap.py
+compile PASS train/padis-mri/training/networks.py
+README commands syntax PASS

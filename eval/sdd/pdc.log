@@ -1,0 +1,33 @@
+LSC3 enc.512x512_block0.conv0 128 -> 256
+LSC3 enc.512x512_block1.conv0 256 -> 256
+LSC3 enc.512x512_block2.conv0 256 -> 256
+LSC3 enc.512x512_block3.conv0 256 -> 256
+LSC3 enc.256x256_block0.conv0 256 -> 256
+LSC3 enc.256x256_block1.conv0 256 -> 256
+LSC3 enc.256x256_block2.conv0 256 -> 256
+LSC3 enc.256x256_block3.conv0 256 -> 256
+LSC3 enc.128x128_block0.conv0 256 -> 256
+LSC3 enc.128x128_block1.conv0 256 -> 256
+LSC3 enc.128x128_block2.conv0 256 -> 256
+LSC3 enc.128x128_block3.conv0 256 -> 256
+LSC3 dec.128x128_block0.conv0 512 -> 256
+LSC3 dec.128x128_block1.conv0 512 -> 256
+LSC3 dec.128x128_block2.conv0 512 -> 256
+LSC3 dec.128x128_block3.conv0 512 -> 256
+LSC3 dec.128x128_block4.conv0 512 -> 256
+LSC3 dec.256x256_block0.conv0 512 -> 256
+LSC3 dec.256x256_block1.conv0 512 -> 256
+LSC3 dec.256x256_block2.conv0 512 -> 256
+LSC3 dec.256x256_block3.conv0 512 -> 256
+LSC3 dec.256x256_block4.conv0 512 -> 256
+LSC3 dec.512x512_block0.conv0 512 -> 256
+LSC3 dec.512x512_block1.conv0 512 -> 256
+LSC3 dec.512x512_block2.conv0 512 -> 256
+LSC3 dec.512x512_block3.conv0 512 -> 256
+LSC3 dec.512x512_block4.conv0 384 -> 256
+LSC layers: 27, SongUNet parameters: 79454850
+PASS old BSS-LSC EMA, strict keys, P16 old/default/fused output & VJP
+[OC] noise_mode=independent, alignment_mode=symmetric, lambda=1.25, pair_geometry=identical, spatial_weight_mode=uniform, global_conditioning=False
+PASS P16 views=[1] loss=torch.Size([1, 2, 16, 16]) input_grad=0.0983131
+PASS P32 views=[1] loss=torch.Size([1, 2, 32, 32]) input_grad=0.140169
+PASS P64 views=[2] loss=torch.Size([1, 2, 64, 64]) input_grad=0.0635961

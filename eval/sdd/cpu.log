@@ -1,0 +1,98 @@
+CPU 2.6.0+cpu atol=1e-6 rtol=1e-5
+LSC3 enc.512x512_block0.conv0 128 -> 256
+LSC3 enc.512x512_block1.conv0 256 -> 256
+LSC3 enc.512x512_block2.conv0 256 -> 256
+LSC3 enc.512x512_block3.conv0 256 -> 256
+LSC3 enc.256x256_block0.conv0 256 -> 256
+LSC3 enc.256x256_block1.conv0 256 -> 256
+LSC3 enc.256x256_block2.conv0 256 -> 256
+LSC3 enc.256x256_block3.conv0 256 -> 256
+LSC3 enc.128x128_block0.conv0 256 -> 256
+LSC3 enc.128x128_block1.conv0 256 -> 256
+LSC3 enc.128x128_block2.conv0 256 -> 256
+LSC3 enc.128x128_block3.conv0 256 -> 256
+LSC3 dec.128x128_block0.conv0 512 -> 256
+LSC3 dec.128x128_block1.conv0 512 -> 256
+LSC3 dec.128x128_block2.conv0 512 -> 256
+LSC3 dec.128x128_block3.conv0 512 -> 256
+LSC3 dec.128x128_block4.conv0 512 -> 256
+LSC3 dec.256x256_block0.conv0 512 -> 256
+LSC3 dec.256x256_block1.conv0 512 -> 256
+LSC3 dec.256x256_block2.conv0 512 -> 256
+LSC3 dec.256x256_block3.conv0 512 -> 256
+LSC3 dec.256x256_block4.conv0 512 -> 256
+LSC3 dec.512x512_block0.conv0 512 -> 256
+LSC3 dec.512x512_block1.conv0 512 -> 256
+LSC3 dec.512x512_block2.conv0 512 -> 256
+LSC3 dec.512x512_block3.conv0 512 -> 256
+LSC3 dec.512x512_block4.conv0 384 -> 256
+LSC layers: 27, SongUNet parameters: 79454850
+P16 actual routes [4, 3, 2, 1, 0] verified
+P32 actual routes [4, 3, 2, 1, 0] verified
+P64 actual routes [4, 3, 2, 1, 0] verified
+P16 actual routes [4, 3, 2, 1, 0] verified
+P32 actual routes [4, 3, 2, 1, 0] verified
+P64 actual routes [4, 3, 2, 1, 0] verified
+16 output max_abs 0.0 allclose True
+16 input_VJP max_abs 0.0 allclose True
+32 output max_abs 0.0 allclose True
+32 input_VJP max_abs 0.0 allclose True
+64 output max_abs 0.0 allclose True
+64 input_VJP max_abs 0.0 allclose True
+LSC3 enc.512x512_block0.conv0 128 -> 256
+LSC3 enc.512x512_block1.conv0 256 -> 256
+LSC3 enc.512x512_block2.conv0 256 -> 256
+LSC3 enc.512x512_block3.conv0 256 -> 256
+LSC3 enc.256x256_block0.conv0 256 -> 256
+LSC3 enc.256x256_block1.conv0 256 -> 256
+LSC3 enc.256x256_block2.conv0 256 -> 256
+LSC3 enc.256x256_block3.conv0 256 -> 256
+LSC3 enc.128x128_block0.conv0 256 -> 256
+LSC3 enc.128x128_block1.conv0 256 -> 256
+LSC3 enc.128x128_block2.conv0 256 -> 256
+LSC3 enc.128x128_block3.conv0 256 -> 256
+LSC3 dec.128x128_block0.conv0 512 -> 256
+LSC3 dec.128x128_block1.conv0 512 -> 256
+LSC3 dec.128x128_block2.conv0 512 -> 256
+LSC3 dec.128x128_block3.conv0 512 -> 256
+LSC3 dec.128x128_block4.conv0 512 -> 256
+LSC3 dec.256x256_block0.conv0 512 -> 256
+LSC3 dec.256x256_block1.conv0 512 -> 256
+LSC3 dec.256x256_block2.conv0 512 -> 256
+LSC3 dec.256x256_block3.conv0 512 -> 256
+LSC3 dec.256x256_block4.conv0 512 -> 256
+LSC3 dec.512x512_block0.conv0 512 -> 256
+LSC3 dec.512x512_block1.conv0 512 -> 256
+LSC3 dec.512x512_block2.conv0 256 -> 256
+LSC3 dec.512x512_block3.conv0 384 -> 256
+LSC3 dec.512x512_block4.conv0 256 -> 256
+LSC layers: 27, SongUNet parameters: 76733058
+B1 skip kernel max |sum| 2.61e-08
+B3 skip kernel max |sum| 2.79e-08
+input gradient norms U/S 180.98423767089844 0.0011918410891667008
+input gradient norms U/S 180.46510314941406 0.0010709407506510615
+B1 skip kernel max |sum| 2.61e-08
+B3 skip kernel max |sum| 2.79e-08
+P16 actual routes [4, 3, None, 0, None] verified
+P32 actual routes [4, 3, None, 0, None] verified
+P64 actual routes [4, 3, None, 0, None] verified
+B1 skip kernel max |sum| 2.61e-08
+B3 skip kernel max |sum| 2.79e-08
+P16 actual routes [4, 3, None, 0, None] verified
+P32 actual routes [4, 3, None, 0, None] verified
+P64 actual routes [4, 3, None, 0, None] verified
+16 output max_abs 0.0 allclose True
+16 input_VJP max_abs 0.0 allclose True
+32 output max_abs 0.0 allclose True
+32 input_VJP max_abs 0.0 allclose True
+64 output max_abs 0.0 allclose True
+64 input_VJP max_abs 0.0 allclose True
+train/deploy params [79454850, 57959042] [76733058, 56285826]
+PASS
+/tmp/sddtest2/recheck.pkl
+16 EDM max_abs_diff=0
+16 input_grad max_abs_diff=0
+32 EDM max_abs_diff=0
+32 input_grad max_abs_diff=0
+64 EDM max_abs_diff=0
+64 input_grad max_abs_diff=0

@@ -172,6 +172,7 @@ def parse_float_list(s):
 @click.option('--wdr', is_flag=True)
 @click.option('--stage-depths', type=parse_int_list, default=None)
 @click.option('--lsc-branches', type=click.Choice(['0', '3']), default='0', show_default=True)
+@click.option('--ca-ndgr', is_flag=True, default=False, help='Project static CoDiP Adam displacements')
 @click.option('--ms-ncdc', is_flag=True, default=False, help='Dynamic dual-scale SDC in four level-0 encoder blocks')
 @click.option('--balanced-lsc', is_flag=True, help='Balance SDC coefficients in LSC3')
 @click.option('--lsc-scale-shift', is_flag=True, help='Use scale-shift in ordinary BSS-LSC blocks')
@@ -497,6 +498,19 @@ def main(**kwargs):
     c.update(loss_scaling=opts.ls, cudnn_benchmark=opts.bench)
     c.update(kimg_per_tick=opts.tick, snapshot_ticks=opts.snap, state_dump_ticks=opts.dump)
 
+    if opts.ca_ndgr:
+        if (not opts.balanced_lsc or opts.ms_ncdc or opts.fp16 or dist.get_world_size() != 1
+                or opts.cbase != 128 or opts.cres != [2, 2, 2] or opts.augment
+                or opts.progressive or opts.cond or opts.train_on_latents or opts.ls != 1
+                or opts.batch != 4 or opts.batch_gpu != 1 or opts.dropout != .05
+                or c.get('patch_list') != [16, 32, 64] or c.get('patch_probs') != [.2, .3, .5]
+                or not c.loss_kwargs.class_name.endswith('.IndependentNoiseOverlapPatch_EDMLoss')
+                or opts.overlap_mode != 'independent' or opts.lambda_overlap != 1.25
+                or opts.overlap_alignment != 'symmetric' or opts.overlap_geometry != 'identical'
+                or opts.overlap_consistency_weight != 'uniform' or opts.overlap_spatial_weight != 'uniform'):
+            raise click.UsageError('CA-NDGR requires the exact one-GPU FP32 C128 static OPA1.25 template in bash/run_codip_ca_ndgr.sh')
+        c.ca_ndgr = True
+
     # Random seed.
     if opts.seed is not None:
         c.seed = opts.seed
@@ -568,7 +582,7 @@ def main(**kwargs):
         if opts.nre_mode == 'active':
             desc += '-smax' + str(opts.nre_sigma_max).replace('.', 'p')
     if opts.balanced_lsc:
-        desc += '-bss-lsc' + ('-ms-ncdc' if opts.ms_ncdc else '')
+        desc += ('-ca-ndgr' if opts.ca_ndgr else '') + '-bss-lsc' + ('-ms-ncdc' if opts.ms_ncdc else '')
     if opts.desc is not None:
         desc += f'-{opts.desc}'
 

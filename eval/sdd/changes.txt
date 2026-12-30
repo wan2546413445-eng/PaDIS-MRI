@@ -1,0 +1,19 @@
+main-WSY  9c61683b199ee90c98bc84dcb431fa9761ebff42
+GitHub 只读拉取所需文件后建立独立本地副本。无服务器工作区或历史配置可供核对。
+M networks.py  显式来源栈，S4/S3/无/S0/无，B1 B3 专用 U 捷径和核投影，B3 24组。
+M train_overlap.py  --sdd 默认关闭，预条件器通过 model_kwargs 传递，限制配对配置与独立运行标签。
+M fuse_lsc.py  复用 effective_weight 和 strict=True，核对融合后路由和 B3 分组。
+A bash/train_sdd.sh  显式独立训练入口。
+A eval/sdd/  CPU 检查、PDC 与旧版回读、GPU 对照和差值报告。
+未修改训练循环、损失、模型持久化工具及后验。历史快照测试使用原提交随机构造的未融合 BSS-LSC 模型。
+CPU 日志见同目录 cpu.log 和 pdc.log。未测 CUDA、正式训练、DPS 峰值、质量与时间。
+原始完整文件 SHA-256 和新文件 SHA-256
+train/padis-mri/training/networks.py
+  before 65638159254a38e0337d0e04a585b10d715eabb03e5ea4f2d5a78815d3386a63
+  after  c320124c2f4db96ffe5411ae655fbd9483a2d5f9a97ef4d214b411b9c7f41886
+train/padis-mri/train_overlap.py
+  before 5bea2d90bec37659114436842cdecf9aab92b292a69eb45e3b2a46bf138ab7d5
+  after  52ef35a0488cf31998564b4f98d28c3cb0f1e76f860716f3b71cb3ee25c3e2c7
+tools/fuse_lsc.py
+  before c1bd7f77866db640e3c4c9241c5ff2af3898f2902a5381538e88d5649b708fc5
+  after  9b3ddf99795d5db9f6712a0172cf423bb021702f7571f9053677e0a64c302fa3
